@@ -373,7 +373,14 @@ __syscall_for_hook(uint64_t number, uint64_t a1, uint64_t a2, uint64_t a3,
         "movq %[arg5], %%r8\n\t"
         "movq %[arg6], %%r9\n\t"
         "movabsq %[gadget], %%r11\n\t"
+        "subq $128, %%rsp\n\t"
+        "pushq %%rbp\n\t"
+        "movq %%rsp, %%rbp\n\t"
+        "andq $-16, %%rsp\n\t"
         "call *%%r11\n\t"
+        "movq %%rbp, %%rsp\n\t"
+        "popq %%rbp\n\t"
+        "addq $128, %%rsp\n\t"
         : "=&a"(result)
         : [number] "r"(number),
           [arg1] "r"(a1),
