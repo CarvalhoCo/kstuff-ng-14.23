@@ -445,6 +445,7 @@ int try_handle_fself_mailbox(uint64_t* regs, uint64_t lr)
             RETURN_FSELF_MAILBOX(0);
         if(kpeek64_checked(self_context + 56, &self_header))
             RETURN_FSELF_MAILBOX(0);
+        s_header_cache.valid = 0;
         if(!is_header_fself(self_header, size, 0, 0, 0, 0))
             RETURN_FSELF_MAILBOX(FSELF_HANDLE_HANDLED);
         if(copy_from_kernel(ctx_data, self_context, sizeof(ctx_data)))
