@@ -57,7 +57,6 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
     if(IS_FPKG(ioctl) || IS_PS4(ioctl))
     {
         METRIC_INC(syscall_ioctl_dispatches);
-        observe_syscall_armed(KSTUFF_SYSCALL_IOCTL);
         handle_ioctl_syscall(regs);
         RETURN_HANDLE_SYSCALL();
     }

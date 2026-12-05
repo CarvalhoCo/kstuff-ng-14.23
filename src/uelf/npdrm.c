@@ -234,19 +234,29 @@ static const uint64_t dbgregs_for_ioctl[6] = {
 
 void handle_ioctl_syscall(uint64_t *regs)
 {
-#if KSTUFF_OBS
     struct ioctl_args uap;
+#if KSTUFF_OBS
     finish_npdrm_ioctl_state();
+#endif
     if(copy_from_kernel(&uap, regs[RSI], sizeof(uap)))
     {
         METRIC_INC(ioctl_prefilter_copy_in_fail_open);
     }
     else
     {
-        s_current_ioctl_state.com = (uint64_t)uap.com;
+        uint64_t com = (uint64_t)uap.com;
+        if(((com >> 8) & 0xff) != 'N')
+        {
+            METRIC_INC(ioctl_prefilter_skipped);
+            return;
+        }
+        METRIC_INC(ioctl_prefilter_allowed);
+#if KSTUFF_OBS
+        s_current_ioctl_state.com = com;
         s_current_ioctl_state.valid = 1;
-        observe_ioctl_com_total(s_current_ioctl_state.com);
-    }
+        observe_ioctl_com_total(com);
 #endif
+    }
+    observe_syscall_armed(KSTUFF_SYSCALL_IOCTL);
     start_syscall_with_dbgregs(regs, dbgregs_for_ioctl);
 }
