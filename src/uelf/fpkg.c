@@ -1352,6 +1352,31 @@ int try_handle_fpkg_trap(uint64_t* regs)
     return 1;
 }
 
+static int zero_clear_key_response(uint64_t dst)
+{
+    const size_t sz = 16;
+    uint64_t phys1, phys1_end;
+    if(!virt2phys(dst, &phys1, &phys1_end) || phys1_end <= phys1)
+        return EFAULT;
+    size_t chk1 = phys1_end - phys1;
+    if(chk1 >= sz)
+    {
+        memset(DMEM + phys1, 0, sz);
+        return 0;
+    }
+    if(dst > ~0ull - chk1)
+        return EFAULT;
+    uint64_t phys2, phys2_end;
+    size_t rem = sz - chk1;
+    if(!virt2phys(dst + chk1, &phys2, &phys2_end)
+    || phys2_end <= phys2
+    || (phys2_end - phys2) < rem)
+        return EFAULT;
+    memset(DMEM + phys1, 0, chk1);
+    memset(DMEM + phys2, 0, rem);
+    return 0;
+}
+
 int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
 {
     const struct fpkg_firmware_profile* fpkg_abi = get_fpkg_profile();
@@ -1774,12 +1799,14 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
             return 0;
 
         int key = HANDLE_TO_IDX(handle);
-        if(key >= 0)
+        if(key >= 0 && claim_fake_key(key))
         {
-            if(copy_to_kernel(regs[RDX], (const uint64_t[16]){}, 16))
+            if(zero_clear_key_response(regs[RDX]))
+            {
+                restore_claimed_fake_key(key);
                 return 0;
-            if(!unregister_fake_key(key))
-                return 0;
+            }
+            release_claimed_fake_key(key);
             regs[RIP] = lr;
             regs[RAX] = 0;
             regs[RSP] += 8;

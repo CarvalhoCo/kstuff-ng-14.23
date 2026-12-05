@@ -22,22 +22,52 @@ int register_fake_key(const uint8_t key_data[32])
     return key_idx;
 }
 
-int unregister_fake_key(int key_id)
+int claim_fake_key(int key_id)
 {
     if(key_id < 0 || key_id >= 63)
+    {
+        METRIC_INC(fake_key_has_misses);
         return 0;
+    }
     uint64_t bit = 1ull << key_id;
     uint64_t mask, mask1;
     mask = __atomic_load_n(&shared_area.ready_mask, __ATOMIC_ACQUIRE);
     do
     {
         if(!(mask & bit))
+        {
+            METRIC_INC(fake_key_has_misses);
             return 0;
+        }
         mask1 = mask & ~bit;
     }
     while(!__atomic_compare_exchange_n(&shared_area.ready_mask, &mask, mask1, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    METRIC_INC(fake_key_has_hits);
+    return 1;
+}
+
+void release_claimed_fake_key(int key_id)
+{
+    if(key_id < 0 || key_id >= 63)
+        return;
+    uint64_t bit = 1ull << key_id;
     __atomic_fetch_and(&shared_area.bitmask, ~bit, __ATOMIC_RELEASE);
     METRIC_INC(fake_key_unregisters);
+}
+
+void restore_claimed_fake_key(int key_id)
+{
+    if(key_id < 0 || key_id >= 63)
+        return;
+    uint64_t bit = 1ull << key_id;
+    __atomic_fetch_or(&shared_area.ready_mask, bit, __ATOMIC_RELEASE);
+}
+
+int unregister_fake_key(int key_id)
+{
+    if(!claim_fake_key(key_id))
+        return 0;
+    release_claimed_fake_key(key_id);
     return 1;
 }
 
