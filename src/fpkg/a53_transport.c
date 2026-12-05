@@ -15,6 +15,7 @@
 #include <sys/types.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <ps5/kernel.h>
@@ -198,18 +199,6 @@ void fpkg_notify_critical(const char *format, ...) {
     notify("%s", message);
 }
 
-static uint32_t kread32(uint64_t address) {
-    uint32_t value = 0;
-    (void)kernel_copyout(address, &value, sizeof(value));
-    return value;
-}
-
-static uint64_t kread64(uint64_t address) {
-    uint64_t value = 0;
-    (void)kernel_copyout(address, &value, sizeof(value));
-    return value;
-}
-
 static int kread32_checked(uint64_t address, uint32_t *value) {
     if (!value)
         return -1;
@@ -290,27 +279,93 @@ static uint32_t round_up_8(uint32_t value) {
 }
 
 
+static int kevent_retry_eintr(int kq, const struct kevent *changelist,
+                              int nchanges, struct kevent *eventlist,
+                              int nevents, const struct timespec *timeout) {
+    struct timespec deadline = {0, 0};
+    int have_deadline = 0;
+    if (timeout) {
+        if (clock_gettime(CLOCK_MONOTONIC, &deadline) == 0) {
+            deadline.tv_sec += timeout->tv_sec;
+            deadline.tv_nsec += timeout->tv_nsec;
+            if (deadline.tv_nsec >= 1000000000L) {
+                deadline.tv_sec += 1;
+                deadline.tv_nsec -= 1000000000L;
+            }
+            have_deadline = 1;
+        }
+    }
+    struct timespec remaining;
+    const struct timespec *wait_ts = timeout;
+    for (;;) {
+        int rc = kevent(kq, changelist, nchanges, eventlist, nevents, wait_ts);
+        if (rc >= 0 || errno != EINTR)
+            return rc;
+        if (!timeout)
+            continue;
+        if (!have_deadline)
+            return rc;
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            errno = EINTR;
+            return rc;
+        }
+        if (now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec))
+            return 0;
+        remaining.tv_sec = deadline.tv_sec - now.tv_sec;
+        remaining.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+        if (remaining.tv_nsec < 0) {
+            remaining.tv_sec -= 1;
+            remaining.tv_nsec += 1000000000L;
+        }
+        wait_ts = &remaining;
+    }
+}
+
+static int is_kernel_ptr(uint64_t addr) {
+    return addr >= 0xffff800000000000ULL;
+}
+
 static int find_mp4_device(void) {
     uint64_t bus = KERNEL_ADDRESS_BUS_DATA_DEVICES;
-    if (!bus) {
+    if (!is_kernel_ptr(bus)) {
         klog_printf("kstuff-ng: fpkg: [!] kernel bus_data_devices address is unavailable\n");
         return -1;
     }
-    uint64_t device = kread64(bus);
-    if (!device) {
-        klog_printf("kstuff-ng: fpkg: [!] bus_data_devices is empty\n");
+    uint64_t device = 0;
+    if (kread64_checked(bus, &device) != 0 || !is_kernel_ptr(device)) {
+        klog_printf("kstuff-ng: fpkg: [!] bus_data_devices is empty or unreadable\n");
         return -1;
     }
 
-    while (device) {
-        uint64_t nameunit = kread64(device + 0x58);
-        if (nameunit && kread32(nameunit) == 0x3034706dU) {
-            g_mp4sc = kread64(device + 0x88);
-            uint64_t bar2_resource = kread64(g_mp4sc + 0x18);
-            g_zcn_bar2 = kread64(bar2_resource + 0x10);
+    for (unsigned steps = 0; is_kernel_ptr(device) && steps < 4096U; ++steps) {
+        uint64_t nameunit = 0;
+        uint32_t name4 = 0;
+        if (kread64_checked(device + 0x58, &nameunit) == 0 &&
+            is_kernel_ptr(nameunit) &&
+            kread32_checked(nameunit, &name4) == 0 &&
+            name4 == 0x3034706dU) {
+            uint64_t mp4sc = 0;
+            uint64_t bar2_resource = 0;
+            uint64_t zcn_bar2 = 0;
+            if (kread64_checked(device + 0x88, &mp4sc) != 0 ||
+                !is_kernel_ptr(mp4sc) ||
+                kread64_checked(mp4sc + 0x18, &bar2_resource) != 0 ||
+                !is_kernel_ptr(bar2_resource) ||
+                kread64_checked(bar2_resource + 0x10, &zcn_bar2) != 0 ||
+                !is_kernel_ptr(zcn_bar2)) {
+                klog_printf("kstuff-ng: fpkg: [!] MP4 device pointers unreadable\n");
+                return -1;
+            }
+            g_mp4sc = mp4sc;
+            g_zcn_bar2 = zcn_bar2;
             return 0;
         }
-        device = kread64(device + 0x18);
+        uint64_t next = 0;
+        if (kread64_checked(device + 0x18, &next) != 0)
+            break;
+        device = next;
     }
     klog_printf("kstuff-ng: fpkg: [!] MP4 device was not found\n");
     return -1;
@@ -343,7 +398,7 @@ static int initialize_mailbox(void) {
 
     struct kevent event;
     EV_SET(&event, fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
-    if (kevent(kq, &event, 1, NULL, 0, NULL) < 0) {
+    if (kevent_retry_eintr(kq, &event, 1, NULL, 0, NULL) < 0) {
         klog_perror("kstuff-ng: fpkg: [!] kevent register");
         goto out;
     }
@@ -356,7 +411,7 @@ static int initialize_mailbox(void) {
     started = 1;
 
     struct timespec timeout = {10, 0};
-    int events = kevent(kq, NULL, 0, &event, 1, &timeout);
+    int events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
     if (events <= 0 || (event.flags & EV_ERROR) != 0) {
         if (events == 0)
             klog_printf("kstuff-ng: fpkg: [!] timeout waiting for the initial coredump event\n");
@@ -529,7 +584,7 @@ static int open_transport_pair(int *fd_out, int *kq_out) {
     }
     struct kevent event;
     EV_SET(&event, fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
-    if (kevent(kq, &event, 1, NULL, 0, NULL) < 0) {
+    if (kevent_retry_eintr(kq, &event, 1, NULL, 0, NULL) < 0) {
         klog_perror("kstuff-ng: fpkg: [!] kevent register");
         close(kq);
         close(fd);
@@ -684,7 +739,7 @@ static int send_packet(struct deci5s_hdr *packet, uint32_t packet_length,
     struct kevent event;
     struct timespec timeout = {15, 0};
     failure_stage = "wait for response";
-    int events = kevent(kq, NULL, 0, &event, 1, &timeout);
+    int events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
     if (events <= 0) {
         if (events == 0)
             klog_printf("kstuff-ng: fpkg: [!] DECI5S response timeout\n");
@@ -1683,7 +1738,7 @@ static int send_sdbgp_packet_ex(void *request, uint32_t request_size,
     struct kevent event;
     struct timespec timeout = {15, 0};
     failure_stage = "wait for response";
-    int events = kevent(kq, NULL, 0, &event, 1, &timeout);
+    int events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
     if (events != 1 || (event.flags & EV_ERROR) != 0) {
         if (events == 0) {
             if (!allow_response_timeout)
@@ -2129,6 +2184,68 @@ restore:
     return result;
 }
 
+struct msgbuf_mdsr_state {
+    uint64_t fields;
+    uint64_t ds_va;
+    uint64_t saved_offset;
+    uint64_t saved_size;
+    uint64_t saved_last;
+};
+
+static int msgbuf_mdsr_snapshot(struct msgbuf_mdsr_state *state,
+                                uint64_t dma_size) {
+    uint64_t count;
+    if (msgbuf_read_mdsr_fields(state->fields, &state->saved_offset,
+                               &state->saved_size, &state->saved_last,
+                               &count) != 0 ||
+        state->saved_offset > 0x10000ULL || !state->saved_size ||
+        state->saved_size > 0x1000000ULL ||
+        state->saved_last > state->saved_size || count != 0 ||
+        dma_size < 0x14000U + 0x1000U ||
+        state->saved_last > dma_size - 0x14000U - 0x1000U)
+        return -1;
+    return 0;
+}
+
+static int msgbuf_mdsr_arm(const struct msgbuf_mdsr_state *state,
+                           uint64_t source_pa, uint64_t requested) {
+    const uint64_t offset = source_pa - state->ds_va;
+    const uint64_t scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state->ds_va;
+    const uint64_t ring_size = 0x10000000ULL;
+    uint64_t observed_offset, observed_size, observed_last;
+    if (kernel_copyin(&scratch_offset, state->fields, 8) != 0 ||
+        kernel_copyin(&ring_size, state->fields + 8, 8) != 0 ||
+        kernel_copyin(&requested, state->fields + 0x10, 8) != 0 ||
+        kernel_copyin(&offset, state->fields, 8) != 0 ||
+        msgbuf_read_mdsr_fields(state->fields, &observed_offset,
+                               &observed_size, &observed_last, NULL) != 0 ||
+        observed_offset != offset || observed_size != ring_size ||
+        observed_last != requested)
+        return -1;
+    return 0;
+}
+
+static int msgbuf_mdsr_restore(const struct msgbuf_mdsr_state *state) {
+    const uint64_t scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state->ds_va;
+    const int restored_scratch = kernel_copyin(&scratch_offset, state->fields, 8);
+    const int restored_last = kernel_copyin(&state->saved_last,
+                                            state->fields + 0x10, 8);
+    const int restored_size = kernel_copyin(&state->saved_size,
+                                            state->fields + 8, 8);
+    const int restored_offset = kernel_copyin(&state->saved_offset,
+                                              state->fields, 8);
+    uint64_t observed_offset, observed_size, observed_last;
+    if (restored_scratch != 0 || restored_last != 0 ||
+        restored_size != 0 || restored_offset != 0 ||
+        msgbuf_read_mdsr_fields(state->fields, &observed_offset,
+                               &observed_size, &observed_last, NULL) != 0 ||
+        observed_offset != state->saved_offset ||
+        observed_size != state->saved_size ||
+        observed_last != state->saved_last)
+        return -1;
+    return 0;
+}
+
 int a53_transport_msgbuf_far_write(uint32_t firmware, uint64_t target,
                                    const void *source, uint32_t source_size,
                                    uint32_t read_size) {
@@ -2180,14 +2297,7 @@ int a53_transport_msgbuf_far_write(uint32_t firmware, uint64_t target,
                read_780, (unsigned long long)magic_780);
         return -2;
     }
-    const uint64_t fields = ds + 0x208;
-    const uint64_t offset = (uint64_t)MSGBUF_DMA_SOURCE_PA -
-                            (uint64_t)DS_VA;
-    const uint64_t ring_size = 0x10000000ULL;
-    const uint64_t requested = read_size;
-    uint64_t saved_offset, saved_size, saved_last, count, dma_size;
-    uint64_t observed_offset, observed_size, observed_last;
-    int restore_offset, restore_size, restore_last;
+    uint64_t dma_size;
     struct {
         struct deci5s_cmd_hdr header;
         struct sdbgp_read_command command;
@@ -2202,38 +2312,16 @@ int a53_transport_msgbuf_far_write(uint32_t firmware, uint64_t target,
         klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF upload parameters rejected\n");
         return -2;
     }
-    if (msgbuf_read_mdsr_fields(fields, &saved_offset, &saved_size,
-                               &saved_last, &count) != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF MDSR field snapshot failed\n");
-        return -2;
-    }
-    if (saved_offset > 0x10000ULL || saved_size == 0 ||
-        saved_size > 0x1000000ULL || saved_last > saved_size) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF MDSR fields implausible: "
-               "offset=0x%llx size=0x%llx last=0x%llx\n",
-               (unsigned long long)saved_offset,
-               (unsigned long long)saved_size,
-               (unsigned long long)saved_last);
-        return -2;
-    }
-    if (count != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF MDSR ring count=%llu "
-               "offset=0x%llx size=0x%llx last=0x%llx; "
-               "unwrapped upload is unsafe\n",
-               (unsigned long long)count,
-               (unsigned long long)saved_offset,
-               (unsigned long long)saved_size,
-               (unsigned long long)saved_last);
+    struct msgbuf_mdsr_state mdsr = {
+        .fields = ds + 0x208,
+        .ds_va = DS_VA,
+    };
+    if (msgbuf_mdsr_snapshot(&mdsr, dma_size) != 0) {
+        klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF MDSR fields are not safe to arm\n");
         return -2;
     }
     int result = -1;
-    if (kernel_copyin(&offset, fields, 8) != 0 ||
-        kernel_copyin(&ring_size, fields + 8, 8) != 0 ||
-        kernel_copyin(&requested, fields + 0x10, 8) != 0 ||
-        msgbuf_read_mdsr_fields(fields, &observed_offset, &observed_size,
-                               &observed_last, NULL) != 0 ||
-        observed_offset != offset || observed_size != ring_size ||
-        observed_last != requested) {
+    if (msgbuf_mdsr_arm(&mdsr, MSGBUF_DMA_SOURCE_PA, read_size) != 0) {
         klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF MDSR arm failed\n");
         goto restore;
     }
@@ -2247,81 +2335,13 @@ int a53_transport_msgbuf_far_write(uint32_t firmware, uint64_t target,
     result = send_sdbgp_packet(&packet, sizeof(packet), source, source_size,
                                  0, 1, NULL, NULL, 0, 0);
 restore:
-    restore_offset = kernel_copyin(&saved_offset, fields, 8);
-    restore_size = kernel_copyin(&saved_size, fields + 8, 8);
-    restore_last = kernel_copyin(&saved_last, fields + 0x10, 8);
-    if (restore_offset != 0 || restore_size != 0 || restore_last != 0 ||
-        msgbuf_read_mdsr_fields(fields, &observed_offset, &observed_size,
-                               &observed_last, NULL) != 0 ||
-        observed_offset != saved_offset || observed_size != saved_size ||
-        observed_last != saved_last) {
+    if (msgbuf_mdsr_restore(&mdsr) != 0) {
         klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF MDSR restoration failed\n");
+        fpkg_notify_critical("[!] CRITICAL FPKG install error: GET_MSGBUF worker "
+                            "upload left MDSR state uncertain");
         result = -1;
     }
     return result;
-}
-
-struct msgbuf_mdsr_state {
-    uint64_t fields;
-    uint64_t ds_va;
-    uint64_t saved_offset;
-    uint64_t saved_size;
-    uint64_t saved_last;
-};
-
-static int msgbuf_mdsr_snapshot(struct msgbuf_mdsr_state *state,
-                                uint64_t dma_size) {
-    uint64_t count;
-    if (msgbuf_read_mdsr_fields(state->fields, &state->saved_offset,
-                               &state->saved_size, &state->saved_last,
-                               &count) != 0 ||
-        state->saved_offset > 0x10000ULL || !state->saved_size ||
-        state->saved_size > 0x1000000ULL ||
-        state->saved_last > state->saved_size || count != 0 ||
-        dma_size < 0x14000U + 0x1000U ||
-        state->saved_last > dma_size - 0x14000U - 0x1000U)
-        return -1;
-    return 0;
-}
-
-static int msgbuf_mdsr_arm(const struct msgbuf_mdsr_state *state,
-                           uint64_t source_pa, uint64_t requested) {
-    const uint64_t offset = source_pa - state->ds_va;
-    const uint64_t scratch_offset = (source_pa + 0x4000U) - state->ds_va;
-    const uint64_t ring_size = 0x10000000ULL;
-    uint64_t observed_offset, observed_size, observed_last;
-    if (kernel_copyin(&scratch_offset, state->fields, 8) != 0 ||
-        kernel_copyin(&ring_size, state->fields + 8, 8) != 0 ||
-        kernel_copyin(&requested, state->fields + 0x10, 8) != 0 ||
-        kernel_copyin(&offset, state->fields, 8) != 0 ||
-        msgbuf_read_mdsr_fields(state->fields, &observed_offset,
-                               &observed_size, &observed_last, NULL) != 0 ||
-        observed_offset != offset || observed_size != ring_size ||
-        observed_last != requested)
-        return -1;
-    return 0;
-}
-
-static int msgbuf_mdsr_restore(const struct msgbuf_mdsr_state *state,
-                               uint64_t source_pa) {
-    const uint64_t scratch_offset = (source_pa + 0x4000U) - state->ds_va;
-    const int restored_scratch = kernel_copyin(&scratch_offset, state->fields, 8);
-    const int restored_last = kernel_copyin(&state->saved_last,
-                                            state->fields + 0x10, 8);
-    const int restored_size = kernel_copyin(&state->saved_size,
-                                            state->fields + 8, 8);
-    const int restored_offset = kernel_copyin(&state->saved_offset,
-                                              state->fields, 8);
-    uint64_t observed_offset, observed_size, observed_last;
-    if (restored_scratch != 0 || restored_last != 0 ||
-        restored_size != 0 || restored_offset != 0 ||
-        msgbuf_read_mdsr_fields(state->fields, &observed_offset,
-                               &observed_size, &observed_last, NULL) != 0 ||
-        observed_offset != state->saved_offset ||
-        observed_size != state->saved_size ||
-        observed_last != state->saved_last)
-        return -1;
-    return 0;
 }
 
 static int msgbuf_publish_data_on_lane(uint32_t firmware, uint64_t data_pa,
@@ -2409,7 +2429,7 @@ static int msgbuf_publish_data_on_lane(uint32_t firmware, uint64_t data_pa,
                                     source, size, lane1, 1, NULL, NULL, 0, 0,
                                     0x10000U, 0, 0);
 restore:
-    if (msgbuf_mdsr_restore(&mdsr, source_pa) != 0) {
+    if (msgbuf_mdsr_restore(&mdsr) != 0) {
         fpkg_notify_critical("[!] CRITICAL FPKG install error: GET_MSGBUF data "
                             "publication left MDSR state uncertain");
         result = -1;
