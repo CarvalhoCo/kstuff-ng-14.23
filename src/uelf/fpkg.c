@@ -88,9 +88,17 @@ static const uint8_t fpkg_plaintext_seed_marker[16] =
     "PPRPLAIN-NOAUTH!";
 
 /* Firmware-specific FPKG ABI and resume data share one retail profile. */
+static const struct fpkg_firmware_profile* s_fpkg_profile;
+static int s_fpkg_profile_initialized;
+
 static const struct fpkg_firmware_profile* get_fpkg_profile(void)
 {
-    return fpkg_firmware_profile_for(FWVER);
+    if(!s_fpkg_profile_initialized)
+    {
+        s_fpkg_profile = fpkg_firmware_profile_for(FWVER);
+        s_fpkg_profile_initialized = 1;
+    }
+    return s_fpkg_profile;
 }
 
 static uint64_t fpkg_pfs_plaintext_get_xts_index(void)
@@ -1295,14 +1303,16 @@ exit:
 
 int is_fpkg_trap_rip(uint64_t rip)
 {
-    uint64_t put_cmac = fpkg_pfs_plaintext_put_cmac_call();
-    uint64_t put_xts = fpkg_pfs_plaintext_put_xts_call();
-    return rip == (uint64_t)sceSblServiceCryptAsync_deref_singleton
-        || rip == fpkg_pfs_plaintext_get_xts_index()
-        || rip == fpkg_pfs_plaintext_get_cmac_index()
-        || (put_cmac && rip == put_cmac)
-        || (put_xts && rip == put_xts)
-        || rip == fpkg_pfs_plaintext_clear_key_missing();
+    if(rip == (uint64_t)sceSblServiceCryptAsync_deref_singleton)
+        return 1;
+    const struct fpkg_firmware_profile* profile = get_fpkg_profile();
+    if(!profile)
+        return 0;
+    return rip == (uint64_t)fpkg_pfs_get_xts_index
+        || rip == (uint64_t)fpkg_pfs_get_cmac_index
+        || rip == (uint64_t)fpkg_pfs_cleanup_keys + profile->cleanup_cmac_call_delta
+        || rip == (uint64_t)fpkg_pfs_cleanup_keys + profile->cleanup_xts_call_delta
+        || rip == (uint64_t)fpkg_pfs_clear_key_missing;
 }
 
 int try_handle_fpkg_trap(uint64_t* regs)
