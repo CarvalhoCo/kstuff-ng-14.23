@@ -1551,7 +1551,7 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
                 return 0;
             memcpy(&pfs_mode, DMEM+req[3]+0x1c, sizeof(pfs_mode));
         }
-        if(!mode_error && fpkg_abi
+        if(!mode_error && fpkg_abi && fpkg_plaintext_latched
         && pfs_mode == FPKG_PFS_CONTROL_PLAINTEXT_NOAUTH)
         {
             /* sm_pfs command 0x0001 returns the fixed verified header size. */
