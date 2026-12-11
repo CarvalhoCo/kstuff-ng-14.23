@@ -29,11 +29,20 @@
 #define EVENT_FLAG_WAITMODE_OR  2U
 #define EVENT_FLAG_ALL_BITS     UINT64_MAX
 #define POWER_POLL_INTERVAL_US  100000U
+#define FPKG_RESUME_NONAWAKE_GRACE_US \
+    ((FPKG_RESUME_TIMEOUT_US / 2U) < 5000000U ? (FPKG_RESUME_TIMEOUT_US / 2U) : 5000000U)
+#define FPKG_RESUME_NONAWAKE_GRACE_POLLS \
+    ((FPKG_RESUME_NONAWAKE_GRACE_US / POWER_POLL_INTERVAL_US) > 0U \
+         ? (FPKG_RESUME_NONAWAKE_GRACE_US / POWER_POLL_INTERVAL_US) : 1U)
 #define FPKG_GROUPED_WRITE_LIMIT 5U
 #define FPKG_RESUME_EVENT_ENTRY_LIMIT 1024U
 #define FPKG_SLEEP_SECURITY_FLAG 0x04U
 
 enum {
+    /* MAIN_ON_STANDBY runs the main SoC and real A53 (for example during
+     * BG_DAILY_CHECK Connected Standby wakes) and calls forceResumeAllApps().
+     * SUSPEND_ON_GOING (300) still closes FPKG readiness before S3. */
+    SYSTEM_STATE_MAIN_ON_STANDBY = 500U,
     SYSTEM_STATE_WORKING = 1000U,
 };
 
@@ -94,6 +103,7 @@ struct power_monitor_state {
     int early_resume_failed;
     enum fpkg_patch_reuse patch_reuse;
     int security_flag_restore_pending;
+    unsigned deferred_resume_polls;
 };
 
 static struct power_monitor_state g_power_monitor = {
@@ -703,7 +713,8 @@ static unsigned system_state(uint64_t pattern)
 
 static int system_state_allows_fpkg(unsigned state)
 {
-    return state == SYSTEM_STATE_WORKING;
+    return state == SYSTEM_STATE_WORKING ||
+           state == SYSTEM_STATE_MAIN_ON_STANDBY;
 }
 
 /* Zero means ready was published.  A positive result means installation
@@ -934,7 +945,7 @@ static int clear_sleep_security_flag(struct power_monitor_state *monitor)
 }
 
 static void poll_power_gate_request(struct power_monitor_state *monitor,
-                                    int working)
+                                    int working, unsigned state)
 {
     if(g_resume_gate < 0)
         return;
@@ -948,8 +959,38 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
     int rc = sceKernelPollEventFlag(g_resume_gate, FPKG_POWER_REQUESTS,
                                     EVENT_FLAG_WAITMODE_OR, &request);
     request &= FPKG_POWER_REQUESTS;
-    if(rc != 0 || !request || (request == FPKG_RESUME_REQUEST && !working))
+    if(rc != 0 || !request)
+    {
+        monitor->deferred_resume_polls = 0;
         return;
+    }
+    if(request == FPKG_RESUME_REQUEST && !working)
+    {
+        /* Give OnResume a bounded grace window to publish WORKING or
+         * MAIN_ON_STANDBY. If the system stays in a non-awake state, deny the
+         * request explicitly so IDLE is restored instead of stranding
+         * ShellCore in a 60 s timeout and wedging subsequent suspend gates. */
+        if(++monitor->deferred_resume_polls < FPKG_RESUME_NONAWAKE_GRACE_POLLS)
+            return;
+        monitor->deferred_resume_polls = 0;
+        if(sceKernelClearEventFlag(g_resume_gate,
+                                   ~(FPKG_POWER_REQUESTS | FPKG_RESUME_IDLE)))
+        {
+            (void)sceKernelSetEventFlag(g_resume_gate,
+                FPKG_RESUME_ACK | FPKG_RESUME_FAILED);
+            return;
+        }
+        monitor->resume_requested = (int)request;
+        monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
+        if(state == ~0U)
+            klog_printf("kstuff-ng: fpkg-resume: [!] denying resume request; system state unavailable\n");
+        else
+            klog_printf("kstuff-ng: fpkg-resume: [!] denying resume request in non-awake state=%u\n",
+                       state);
+        complete_resume_gate_request(monitor, 0);
+        return;
+    }
+    monitor->deferred_resume_polls = 0;
     if(sceKernelClearEventFlag(g_resume_gate,
                                ~(FPKG_POWER_REQUESTS | FPKG_RESUME_IDLE)))
     {
@@ -1058,7 +1099,7 @@ static void *power_monitor_main(void *arg)
             if(open_system_state_flag(&monitor->event_flag, &pattern))
             {
                 power_monitor_fail_closed(monitor, 0);
-                poll_power_gate_request(monitor, 0);
+                poll_power_gate_request(monitor, 0, ~0U);
                 usleep(POWER_POLL_INTERVAL_US);
                 continue;
             }
@@ -1071,7 +1112,7 @@ static void *power_monitor_main(void *arg)
             power_monitor_fail_closed(monitor, 0);
             sceKernelCloseEventFlag(monitor->event_flag);
             monitor->event_flag = -1;
-            poll_power_gate_request(monitor, 0);
+            poll_power_gate_request(monitor, 0, ~0U);
             usleep(POWER_POLL_INTERVAL_US);
             continue;
         }
@@ -1084,11 +1125,12 @@ static void *power_monitor_main(void *arg)
                        state, (unsigned long long)pattern);
             previous_state = state;
         }
-        /* WORKING is published inside OnResume. Do not start an A53
-         * transaction there: it can occupy this sole request consumer before
-         * ShellCore reaches the gate. Consume app-resume requests only in
-         * WORKING; synchronous preparation must also work before suspend. */
-        poll_power_gate_request(monitor, working);
+        /* WORKING or MAIN_ON_STANDBY is published inside OnResume. Do not
+         * start an A53 transaction there: it can occupy this sole request
+         * consumer before ShellCore reaches the gate. Consume app-resume
+         * requests only in awake states; synchronous preparation must also
+         * work before suspend. */
+        poll_power_gate_request(monitor, working, state);
         if(!working)
         {
             power_monitor_fail_closed(monitor, 1);
@@ -1225,6 +1267,8 @@ int fpkg_manager_start_power_monitor(void)
     clear_resume_shadow_state(&g_power_monitor);
     g_power_monitor.early_resume_failed = 0;
     g_power_monitor.patch_reuse = FPKG_PATCH_REUSE_NONE;
+    g_power_monitor.security_flag_restore_pending = 0;
+    g_power_monitor.deferred_resume_polls = 0;
     if(open_system_state_flag(&g_power_monitor.event_flag, &pattern))
     {
         power_monitor_fail_closed(&g_power_monitor, 0);
