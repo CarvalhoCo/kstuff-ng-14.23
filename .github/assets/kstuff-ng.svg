@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="420" viewBox="0 0 1440 420" role="img" aria-labelledby="title desc">
+  <title id="title">kstuff-ng</title>
+  <desc id="desc">PlayStation 5 payload. FPKG support, FSELF loading, and rest-mode handling. Cyan and violet circuitry surrounds a layered crystalline core.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#080f1c"/><stop offset=".55" stop-color="#10152a"/><stop offset="1" stop-color="#1c1432"/></linearGradient>
+    <radialGradient id="aura"><stop stop-color="#7352e4" stop-opacity=".36"/><stop offset="1" stop-color="#7352e4" stop-opacity="0"/></radialGradient>
+    <radialGradient id="cyanAura"><stop stop-color="#32dff0" stop-opacity=".16"/><stop offset="1" stop-color="#32dff0" stop-opacity="0"/></radialGradient>
+    <linearGradient id="spectrum" x1="0" y1="0" x2="1" y2=".35"><stop stop-color="#74f3ef"/><stop offset=".48" stop-color="#90c8ff"/><stop offset="1" stop-color="#c1a0ff"/></linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#75f2ef"/><stop offset=".45" stop-color="#496bb3"/><stop offset="1" stop-color="#c6a0ff"/></linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2=".9" y2="1"><stop stop-color="#253d58" stop-opacity=".93"/><stop offset=".52" stop-color="#1c2547" stop-opacity=".96"/><stop offset="1" stop-color="#47326c"/></linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#142735"/><stop offset="1" stop-color="#42336c"/></linearGradient>
+    <linearGradient id="fade"><stop stop-color="#8abdfb" stop-opacity="0"/><stop offset=".5" stop-color="#8abdfb" stop-opacity=".3"/><stop offset="1" stop-color="#ad92fc" stop-opacity="0"/></linearGradient>
+    <pattern id="dots" width="28" height="28" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".7" fill="#99b6df" opacity=".13"/></pattern>
+    <clipPath id="bounds"><rect width="1440" height="420" rx="24"/></clipPath>
+    <filter id="glow" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="4"/></filter>
+  </defs>
+  <g clip-path="url(#bounds)">
+    <rect width="1440" height="420" fill="url(#background)"/>
+    <rect width="1440" height="420" fill="url(#dots)"/>
+    <ellipse cx="1190" cy="190" rx="420" ry="310" fill="url(#aura)"/>
+    <ellipse cx="865" cy="130" rx="340" ry="270" fill="url(#cyanAura)"/>
+    <path d="M760 420 1180 0M900 420 1320 0M1040 420 1460 0" stroke="#9aa4f5" stroke-opacity=".035" stroke-width="72"/>
+    <g fill="none" stroke="url(#fade)">
+      <ellipse cx="1143" cy="212" rx="270" ry="112" transform="rotate(-24 1143 212)"/>
+      <ellipse cx="1143" cy="212" rx="300" ry="144" transform="rotate(-24 1143 212)" stroke-dasharray="2 9"/>
+      <path d="M763 115H901L947 161H1010M843 331H966L1018 279M1272 146H1330L1370 106H1440M1254 277H1321L1363 319H1450"/>
+    </g>
+    <g fill="#80e8f2"><circle cx="901" cy="115" r="3"/><circle cx="966" cy="331" r="3"/><circle cx="1388" cy="116" r="2"/><circle cx="887" cy="239" r="2"/></g>
+    <g fill="#bc9bff"><circle cx="1330" cy="146" r="3"/><circle cx="1321" cy="277" r="3"/><circle cx="1110" cy="43" r="2"/></g>
+    <g transform="translate(1144 213)">
+      <path d="M0-131 130-57V80L0 154-130 80V-57Z" fill="#070e20" opacity=".55"/>
+      <path d="M0-112 112-48V62L0 126-112 62V-48Z" fill="url(#edge)" stroke="#6c69ae" stroke-opacity=".5"/>
+      <path d="M-112 43 0 107 112 43V62L0 126-112 62Z" fill="#322b58"/>
+      <path d="M0-131 112-67V43L0 107-112 43V-67Z" fill="url(#glass)" stroke="url(#rim)" stroke-width="1.5"/>
+      <path d="M0-114 97-59V35L0 90-97 35V-59Z" fill="none" stroke="url(#rim)" stroke-opacity=".3"/>
+      <path d="M-112-67 0-3 112-67M0-3V107" fill="none" stroke="#a0c7ff" stroke-opacity=".12"/>
+      <path d="M0-131 112-67 0-3-112-67Z" fill="#80e8f2" opacity=".035"/>
+      <path d="M-112-51V-67L-96-76M96-76 112-67V-51M16 98 0 107-16 98" fill="none" stroke="url(#spectrum)" stroke-width="3" stroke-linecap="round"/>
+      <path d="M-40-47V29M-23-9 19-47M-23-9 24 29M45-47 28-17" fill="none" stroke="#89dcff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)" opacity=".55"/>
+      <path d="M-40-47V29M-23-9 19-47M-23-9 24 29M45-47 28-17" fill="none" stroke="url(#spectrum)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M-89 74 0 125 89 74" fill="none" stroke="#a98bf8" stroke-opacity=".55"/>
+      <circle cx="0" cy="-131" r="3" fill="#b6fff7"/>
+    </g>
+    <rect x="74" y="68" width="26" height="3" rx="1.5" fill="#7ae8ed"/>
+    <text x="114" y="74" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="600" letter-spacing="3.5" fill="#a6b5d0">PLAYSTATION 5 PAYLOAD</text>
+    <text x="69" y="209" font-family="Segoe UI,Arial,sans-serif" font-size="108" font-weight="700" letter-spacing="-5" fill="#f0f5ff">kstuff<tspan fill="url(#spectrum)">-ng</tspan></text>
+    <text x="75" y="261" font-family="Segoe UI,Arial,sans-serif" font-size="20" letter-spacing=".4" fill="#afbed7">FPKG support. FSELF loading. Rest-mode handling.</text>
+    <path d="M75 303H620" stroke="url(#fade)"/>
+    <g font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="600" letter-spacing="2.1" fill="#8295b9"><text x="75" y="339">KERNEL</text><text x="209" y="339">SHELL</text><text x="330" y="339">CRYPTO</text></g>
+    <g fill="#81dfe9" opacity=".65"><circle cx="179" cy="335" r="1.5"/><circle cx="300" cy="335" r="1.5"/></g>
+    <path d="M75 393H1365" stroke="url(#fade)"/>
+    <rect x="75" y="392" width="110" height="2" rx="1" fill="url(#spectrum)"/>
+  </g>
+  <rect x=".75" y=".75" width="1438.5" height="418.5" rx="23.25" fill="none" stroke="url(#rim)" stroke-opacity=".23" stroke-width="1.5"/>
+</svg>
