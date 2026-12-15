@@ -112,6 +112,7 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
         {
             stack_frame[6] = stack_frame[7] = stack_frame[8] = stack_frame[9] = 0;
             stack_frame[10] &= -16;
+            stack_frame[11] = 0x400;
         }
         if(push_stack_checked(regs, stack_frame, sizeof(stack_frame)))
             return EFAULT;
@@ -333,10 +334,9 @@ fail_remote_syscall:
         if(trap == 3 && !(uint32_t)regs[RAX])
         {
             uint64_t retval;
-            if(kpeek64_checked(tail[1]+td_retval, &retval))
+            if(kpeek64_checked(tail[1]+td_retval, &retval)
+            || copy_u64_to_kernel(tail[0]+td_retval, retval))
                 regs[RAX] = EFAULT;
-            else
-                kpoke64(tail[0]+td_retval, retval);
         }
         regs[RIP] = tail[8];
     }
