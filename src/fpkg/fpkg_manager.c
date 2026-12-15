@@ -1013,7 +1013,23 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
         int result = prepare_suspend_contexts(monitor);
         if(!result)
+        {
             result = clear_sleep_security_flag(monitor);
+            if(result && monitor->early_resume_armed)
+            {
+                kstuff_krw_lock();
+                if(restore_resume_args(monitor, 0))
+                {
+                    monitor->early_resume_failed = 1;
+                    klog_printf("kstuff-ng: fpkg-resume: callback rollback failed after security_flags error; reboot required\n");
+                }
+                else
+                {
+                    clear_resume_shadow_state(monitor);
+                }
+                kstuff_krw_unlock();
+            }
+        }
         if(result && previous != FPKG_PATCH_REUSE_NONE &&
            !monitor->early_resume_failed && !monitor->resume_mount_count)
             monitor->patch_reuse = FPKG_PATCH_REUSE_REJECTED;
