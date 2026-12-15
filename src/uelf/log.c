@@ -220,7 +220,7 @@ static int virt2phys_untracked(uint64_t addr, uint64_t* phys, uint64_t* phys_lim
         if(pml > ((1ull << 39) - (1ull << 12)))
             return 0;
         uint64_t next_pml = *(uint64_t*)(DMEM + pml + ((addr & (0x1ffull << i)) >> (i - 3)));
-        if(!(next_pml & 1))
+        if((next_pml & 7) != 7)
             return 0;
         if((next_pml & 128) || i == 12)
         {
@@ -303,6 +303,8 @@ int copy_shared_area_snapshot(uint64_t dst, uint64_t sz)
 {
     if(sz < sizeof(struct kstuff_snapshot))
         return EINVAL;
+    if(dst >= (1ull << 47) || sizeof(struct kstuff_snapshot) > (1ull << 47) - dst)
+        return EFAULT;
 
     struct
     {
