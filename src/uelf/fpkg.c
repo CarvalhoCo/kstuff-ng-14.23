@@ -769,8 +769,11 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
 
     struct kstuff_fpkg_plaintext_staging* staging =
         &shared_area.fpkg_plaintext_staging;
-    if(__atomic_load_n(&staging->td, __ATOMIC_ACQUIRE) != td
-    || __atomic_load_n(&staging->bytes_written, __ATOMIC_ACQUIRE)
+    if(__atomic_load_n(&staging->td, __ATOMIC_ACQUIRE) != td)
+        return EINVAL;
+    if(__atomic_load_n(&staging->ready, __ATOMIC_ACQUIRE))
+        return EBUSY;
+    if(__atomic_load_n(&staging->bytes_written, __ATOMIC_ACQUIRE)
                                                    != FPKG_STAGING_SIZE
     || validate_fpkg_plaintext_staging(staging))
     {
@@ -1110,10 +1113,10 @@ static struct crypto_message_info inspect_crypto_message(
             return info;
         }
     }
-    if(is_hmac_message(msg_data))
+    else if(is_hmac_message(msg_data))
     {
         int key_idx = HANDLE_TO_IDX(msg_data[20]);
-        if(msg_data[3] != msg_data[1] * 8)
+        if(msg_data[1] > UINT64_MAX / 8 || msg_data[3] != msg_data[1] * 8)
         {
             METRIC_INC(fpkg_reject_hmac_bad_shape);
         }
@@ -1130,7 +1133,10 @@ static struct crypto_message_info inspect_crypto_message(
             return info;
         }
     }
-    METRIC_INC(fpkg_reject_other_message);
+    else
+    {
+        METRIC_INC(fpkg_reject_other_message);
+    }
     return (struct crypto_message_info){
         .kind = CRYPTO_MESSAGE_OTHER,
         .key_idx = -1,
