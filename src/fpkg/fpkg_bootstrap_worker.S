@@ -14,9 +14,6 @@ fpkg_msgbuf_blob_start:
     str x21, [sp, #0x20]
     mov x29, sp
     mov w19, wzr
-    mov w15, wzr               /* status */
-    mov w16, wzr               /* current record */
-    mov w13, wzr               /* response helper completed */
     mov x21, x0               /* Stock SDBGP handler context. */
     ldr x9, [x21, #40]        /* Current GET_BACKTRACE command. */
     cbz x9, .Lbad_request
@@ -58,7 +55,9 @@ fpkg_msgbuf_blob_start:
     ldr x9, [x9, #16]
     blr x9
     cbnz w0, .Lresponse_failed
-    mov w13, #1
+    mov w13, #1               /* response helper completed */
+    mov w15, wzr              /* status */
+    mov w16, wzr              /* current record */
 
     /* Check every non-cave word before writing either cave. A live hook
      * requires both caves to contain the complete replacement already. */
@@ -141,6 +140,8 @@ fpkg_msgbuf_blob_start:
     mov w15, #6
     b .Lreturn_failed
 .Lresponse_failed:
+    mov w13, wzr
+    mov w16, wzr
     mov w15, #6
     b .Lfinish
 .Lunmapped:
@@ -207,7 +208,7 @@ fpkg_msgbuf_blob_start:
     bfi w9, w19, #24, #8
     str w9, [x8, #36]
     dc cvac, x8
-    add x9, x8, #32
+    add x9, x8, #39
     dc cvac, x9
     dsb sy
     cmp w15, #6
