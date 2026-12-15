@@ -12,6 +12,8 @@ typedef struct {
 } notify_request_t;
 
 _Static_assert(sizeof(notify_request_t) == 0xc30, "unexpected notification request size");
+_Static_assert(offsetof(notify_request_t, message) == 45, "unexpected notification message offset");
+_Static_assert(sizeof(((notify_request_t *)0)->message) == 1024, "unexpected notification message capacity");
 
 int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
 
