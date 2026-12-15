@@ -1662,10 +1662,12 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         // so kit offsets should work on retails, but to be safe, in case this changes in the future
         // only report the offset if from a retail console
         if (!is_kit) {
-            int64_t syscall_cfi_table_jmp_int3_offset = offsets.syscall_cfi_table_jmp_int3 - kdata_base;
-            char log[128];
-            snprintf(log, sizeof(log), "syscall_cfi_table_jmp_int3 offset missing.\nPlease contribute this offset: %s0x%llx", (offsets.syscall_cfi_table_jmp_int3 > kdata_base) ? "+" : "-", (syscall_cfi_table_jmp_int3_offset > 0) ? syscall_cfi_table_jmp_int3_offset : -syscall_cfi_table_jmp_int3_offset);
-            notify("%s", log);
+            uint64_t delta = (offsets.syscall_cfi_table_jmp_int3 >= kdata_base)
+                ? (offsets.syscall_cfi_table_jmp_int3 - kdata_base)
+                : (kdata_base - offsets.syscall_cfi_table_jmp_int3);
+            notify("syscall_cfi_table_jmp_int3 offset missing.\nPlease contribute this offset: %s0x%llx",
+                   (offsets.syscall_cfi_table_jmp_int3 > kdata_base) ? "+" : "-",
+                   (unsigned long long)delta);
         }
     }
 #endif
@@ -1980,9 +1982,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
                                sceKernelIsTestKit() ? "Testkit" : 
                                "Retail";
 
-    char msg[128];
-    snprintf(msg, sizeof(msg), "Welcome To Kstuff NG 1.04\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, Pharaoh2k, ArkSama and Fuuko",
-             (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
-    notify("%s", msg);
+    notify("Welcome To Kstuff NG 1.04\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, Pharaoh2k, ArkSama and Fuuko",
+           (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     return 0;
 }
