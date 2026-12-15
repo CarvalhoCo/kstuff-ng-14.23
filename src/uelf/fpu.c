@@ -154,7 +154,7 @@ int uelf_fpu_enter(void)
         return 1;
     }
     save_fpu_state();
-    asm volatile("finit");
+    asm volatile("fninit");
     uint32_t mxcsr = 0x1f80;
     asm volatile("ldmxcsr %0"::"m"(mxcsr));
     fpu_state_saved = 1;
