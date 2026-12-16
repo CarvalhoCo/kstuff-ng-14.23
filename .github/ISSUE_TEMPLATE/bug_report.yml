@@ -1,0 +1,121 @@
+name: Bug report
+description: Report a bug, crash, kernel panic, or regression in kstuff-ng
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please fill out all required fields after testing on a clean reboot. Reports missing environment details or payload load order are very hard to reproduce and may be closed.
+
+  - type: input
+    id: firmware
+    attributes:
+      label: PS5 Firmware
+      description: Exact firmware version on the console.
+      placeholder: "e.g. 13.40, 10.01, 4.03"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: console_type
+    attributes:
+      label: Console Type
+      options:
+        - Retail
+        - TestKit
+        - DevKit
+    validations:
+      required: true
+
+  - type: input
+    id: ps5_model
+    attributes:
+      label: PS5 Model
+      description: Console model number (CFI-xxxx).
+      placeholder: "e.g. CFI-1115A, CFI-2014B, CFI-7021"
+    validations:
+      required: true
+
+  - type: input
+    id: kstuff_version
+    attributes:
+      label: kstuff-ng Version / Build
+      description: Release tag (e.g. v1.05) or commit SHA, plus whether you used an official release or a custom build (list any changed Makefile options).
+      placeholder: "e.g. v1.05 (official release)"
+    validations:
+      required: true
+
+  - type: input
+    id: loader
+    attributes:
+      label: Exploit and Payload Loader
+      description: Which jailbreak entrypoint and ELF loader were used.
+      placeholder: "e.g. Y2JB + elfldr, WebKit Autoloader, LUA + elfldr"
+    validations:
+      required: true
+
+  - type: textarea
+    id: payloads
+    attributes:
+      label: Other Loaded Payloads / Plugins and Load Order
+      description: List every other payload/plugin loaded and the order/timing, or state "kstuff-ng only".
+      placeholder: "e.g. elfldr -> kstuff-ng 1.05 -> nanodns -> ftpsrv (or kstuff-ng only)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: isolated_test
+    attributes:
+      label: Reproduces with ONLY kstuff-ng loaded (after a clean reboot)?
+      description: Please test with no other payloads/plugins loaded if possible to rule out conflicts.
+      options:
+        - "Yes - reproduces with kstuff-ng alone"
+        - "No - only happens when combined with other payloads/plugins"
+        - "Not tested yet"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: previous_version
+    attributes:
+      label: Previous Release Comparison
+      description: Did the same setup work on the previous release (e.g. v1.04)?
+      options:
+        - "Worked on previous release (regression)"
+        - "Also fails on previous release"
+        - "First time testing / not tested on previous release"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What Happened & Steps to Reproduce
+      description: Describe the exact steps, what you expected, and what actually happened (include title ID / FPKG vs retail app if game-related, or suspend/resume stage if Rest Mode-related).
+      placeholder: |
+        1. Boot console and run exploit
+        2. Load kstuff-ng ...
+        3. Launch ...
+        4. Observed ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (klog)
+      description: Paste or attach relevant klog output (especially `kstuff-ng:`, `fpkg:`, and `fpkg-resume:` lines). If unavailable (e.g. instant KP), briefly state why.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I tested after a clean console reboot (not over a previous payload session).
+          required: true
+        - label: I searched existing open and closed issues to make sure this is not a duplicate.
+          required: true
