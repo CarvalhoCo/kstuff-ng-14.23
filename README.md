@@ -51,7 +51,7 @@ The welcome notification appears earlier in initialization. For FPKG use, wait f
 
 ### Recommended payload order
 
-The [v1.04 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.04) recommend this order for loading speed when using these payloads:
+The [v1.05 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.05) recommend this order for loading speed when using these payloads:
 
 ```text
 kstuff-ng  ->  shadowmountplus  ->  nanodns  ->  ftpsrv
@@ -74,7 +74,7 @@ Compare the calculated hash with the first field in the accompanying `kstuff.elf
 
 ## Compatibility
 
-The **v1.04 Beta release declares firmware support from 1.00 to 13.60**. DevKit and TestKit support was added in v1.02. Compatibility still depends on the exact firmware, console type, and available exploit/loader. Consult the selected release's notes for build-specific changes and reported testing.
+The **v1.05 release declares firmware support from 1.00 to 13.60**. DevKit and TestKit support was added in v1.02. Compatibility still depends on the exact firmware, console type, and available exploit/loader. Consult the selected release's notes for build-specific changes and reported testing.
 
 | Scope | Status |
 | :--- | :--- |
@@ -90,16 +90,16 @@ The Makefile exposes `FPKG_FW_14_PLUS=1`. This raises the FPKG policy ceiling to
 
 </details>
 
-## v1.04 highlights
+## v1.05 highlights
 
-The [v1.04 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.04) report:
+The [v1.05 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.05) report:
 
-- Faster startup and FPKG patch installation.
-- A fix for a kernel panic that could occur when launching kstuff.
-- Stability improvements for rest mode, game loading, and ShellUI patching.
-- Fixes for intermittent application database patch failures.
-- Additional bounds checks in SELF, RIF, and legacy EEKPFS handling.
-- Removal of unused debugger code, disabled pre-worker A53 reads, and improvements to build reliability and diagnostics.
+- Reduced background CPU overhead during normal system use and game launches through ShellCore NPDRM ioctl pre-filtering and per-CPU firmware profile caching (verified on FW 4.03 and 13.60).
+- A fix for a rare CPU hang that could occur when a thread entered UELF with a pending floating-point exception.
+- Rest-mode improvements for standby resume handling and rollback of suspend hooks if sleep preparation fails.
+- Hardening across PS5 FPKG patching, plaintext mounting, fake-key handling, and FSELF verification.
+- ShellUI hook safety fixes and reduced idle background polling when ShellUI is already patched.
+- Fixes for internal syscall lookup, debug-register cleanup, diagnostic snapshot bounds checks, and incremental build dependencies.
 
 See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for earlier changes and downloads.
 
@@ -129,7 +129,7 @@ cd kstuff-ng
 make -j"$(nproc)"
 ```
 
-The output is **`kstuff.elf`** in the repository root. To reproduce a specific published release, check out its tag (such as `v1.04`) and run `git submodule update --init --recursive` before `make`.
+The output is **`kstuff.elf`** in the repository root. To reproduce a specific published release, check out its tag (such as `v1.05`) and run `git submodule update --init --recursive` before `make`.
 
 <details>
 <summary><strong>Build options and maintenance</strong></summary>
