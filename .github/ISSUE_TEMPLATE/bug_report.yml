@@ -29,15 +29,6 @@ body:
       required: true
 
   - type: input
-    id: ps5_model
-    attributes:
-      label: PS5 Model
-      description: Console model number (CFI-xxxx).
-      placeholder: "e.g. CFI-1115A, CFI-2014B, CFI-7021"
-    validations:
-      required: true
-
-  - type: input
     id: kstuff_version
     attributes:
       label: kstuff-ng Version / Build
