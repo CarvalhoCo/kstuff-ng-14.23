@@ -778,9 +778,11 @@ int read_dbgregs_checked(uint64_t* dr)
 {
     METRIC_INC(dbg_read_calls);
 #if KSTUFF_KELF_NO_TF
-    /* Debug registers are only reachable through single-step gadgets, and a kernel #DB is fatal on 14.xx. */
-    (void)dr;
-    return EFAULT;
+    /* No-TF builds never arm a DR, so report the reset state instead of reading through a single-step gadget. */
+    dr[0] = dr[1] = dr[2] = dr[3] = 0;
+    dr[4] = 0xffff0ff0;
+    dr[5] = 0x400;
+    return 0;
 #endif
     uint64_t regs[NREGS] = { [RIP] = (uint64_t)dr2gpr_start, 0x20, 2, 0, 0, [R8] = 0xdeadbeefdeadbeef };
     if(run_gadget_checked(regs))
@@ -811,9 +813,8 @@ int write_dbgregs_checked(const uint64_t* dr)
 
     METRIC_INC(dbg_write_calls);
 #if KSTUFF_KELF_NO_TF
-    /* Same as read_dbgregs_checked: an armed kernel DR breakpoint would raise a #DB that never returns. */
-    (void)dr;
-    return EFAULT;
+    /* Restoring the disabled state is a no-op; arming a breakpoint would raise a #DB that never returns on 14.xx. */
+    return (dr[5] & 0xff) ? EFAULT : 0;
 #endif
     METRIC_INC(dbg_write_chain_calls);
     METRIC_INC(dbg_write_elided_gadgets);
