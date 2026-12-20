@@ -1670,7 +1670,28 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     klog_printf("kstuff-ng: DIAG IDT int1/3/13 read ok; getting fwver\n");
     uint64_t fwver = r0gdb_get_fw_version() >> 16;
     klog_printf("kstuff-ng: DIAG fwver got\n"); usleep(120000);
+
+#ifdef KSTUFF_BISECT_VARIANT_B
+    /* --- VARIANT B: full copyout sequence ran (arms the bug); now RESET the pipe
+     * to the empty state copyin uses (cnt=0), clearing the dangling kernel buffer
+     * ptr that a later callout dereferences. If we survive the heartbeat -> fix. --- */
+    {
+        extern uint64_t rpipe;
+        extern int kwrite20(uint64_t, uint64_t, uint64_t, uint32_t);
+        kwrite20(rpipe, 0, 0x4000000000000000, 0);   /* cnt=0, empty */
+        klog_printf("kstuff-ng: DIAG VARB pipe reset done; heartbeat\n");
+        usleep(120000);
+        for(int hb = 0; hb < 30; hb++)
+        {
+            klog_printf("kstuff-ng: DIAG VARB heartbeat t=%dms\n", hb*100);
+            usleep(100000);
+        }
+        klog_printf("kstuff-ng: DIAG VARB survived 3s after pipe reset -> FIX CONFIRMED\n");
+        return 1;
+    }
+#endif
     klog_printf("kstuff-ng: DIAG fwver=0x%lx; entering CFI/int3-hook setup\n", (unsigned long)fwver);
+    klog_printf("kstuff-ng: DIAG H1 past-fwver (pipe fix held)\n"); usleep(120000);
 
 #ifdef USE_INT3_SYSCALL_HOOK
     int is_kit = sceKernelIsTestKit() || sceKernelIsDevKit();
@@ -1700,10 +1721,13 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
 #endif
 
+    klog_printf("kstuff-ng: DIAG H2 kmalloc loop start\n"); usleep(120000);
     for(int i = 0; i < 0x300; i += 2)
         r0gdb_kmalloc(0x100);
+    klog_printf("kstuff-ng: DIAG H3 kmalloc loop done\n"); usleep(120000);
     kmalloc_add_block(KMALLOC_CHUNK_SIZE);
     uint64_t comparison_table_base = (uint64_t)kmalloc(131072);
+    klog_printf("kstuff-ng: DIAG H4 comparison_table alloc ok\n"); usleep(120000);
     uint64_t comparison_table = ((comparison_table_base - 1) | 65535) + 1;
     uint8_t* comparison_table_data = mmap(0, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
     if(comparison_table_data == MAP_FAILED)
@@ -1713,6 +1737,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
             comparison_table_data[256*i+j] = 8*(1+(i>j)-(i<j));
     /* Keep each write within the known working 4 KiB pipe transfer limit. */
     copyin_chunks_or_die(comparison_table, comparison_table_data, 65536, 0x1000);
+    klog_printf("kstuff-ng: DIAG H5 comparison_table copyin ok\n"); usleep(120000);
     munmap(comparison_table_data, 65536);
     uint64_t shared_area_kernel;
     if(comparison_table - comparison_table_base > SHARED_AREA_SIZE)

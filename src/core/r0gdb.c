@@ -173,7 +173,11 @@ ssize_t copyout(void* dst, uint64_t src, size_t count)
     getpid(); //leaks td_retval offset
     volatile double x = 1; //makes sure PCB_FPUINITDONE is set
     x += 1;
-    return read(the_pipe[0], dst, count);
+    ssize_t r = read(the_pipe[0], dst, count);
+    /* reset pipe to empty (cnt=0) so the dangling kernel buffer ptr left by the
+     * copyout isn't dereferenced by a later kernel callout -> async panic (14.00). */
+    kwrite20(rpipe, 0, 0x4000000000000000, 0);
+    return r;
 }
 
 ssize_t copyin(uint64_t dst, const void* src, size_t count)
