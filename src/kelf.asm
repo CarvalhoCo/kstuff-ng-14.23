@@ -24,6 +24,10 @@ extern comparison_table
 extern cr0_load
 extern cr0_clear_store
 extern cr0_write_ret
+%ifdef KELF_NO_TF
+extern savectx_cr0
+extern resumectx_cr3
+%endif
 
 global _start
 
@@ -66,6 +70,32 @@ dq 0
 dq (%2) ; data to be copied, also popped into rbp
 %endmacro
 
+%ifdef KELF_NO_TF
+; pokeq where, value: copy from a constant so the trap path needs only entry-region gadgets.
+%macro pokeq 2
+memcpy (%1), %%value, 8
+section .data.qword
+%%value:
+dq (%2)
+section .text
+%endmacro
+
+; Without TF, CR3 changes go through resumectx entered at its CR3 load; it then pivots to rsp=[ctx+0x28] and rets into [ctx+0x38].
+; Pointing rsp at a chain label whose first qword is pop_all_iret resumes that chain exactly as a ret would.
+%macro write_cr3_from_ctx 0
+pokeq cr3_ctx+0x38, pop_all_iret
+pokeq cr3_ctx+0x110, 0 ; skip the debug register reload
+dq pop_all_iret
+times iret_rdi db 0
+dq cr3_ctx
+times iret_rip-iret_rdi-8 db 0
+dq resumectx_cr3
+dq 0x20
+dq 2
+dq cr3_ctx_scratch_stack
+dq 0
+%endmacro
+%else
 ; pokeq where, value
 %macro pokeq 2
 dq pop_all_iret
@@ -84,6 +114,7 @@ dq 0
 %%stack_after:
 dq nop_ret ; executed by ret, or consumed as rbp by pop rbp; ret
 %endmacro
+%endif
 
 ; Switch back to the UELF address space and resume the suspended yield().
 ; This is instantiated for both CR0 stacks so neither path needs a stack-pivot
@@ -355,6 +386,18 @@ dq main
 dq 0
 
 main:
+%ifdef KELF_NO_TF
+; savectx entered at its CR0 read stores CR0-CR4, IDTR, LDTR and TR into cr3_ctx and rets into after_read_cr3.
+dq pop_all_iret
+times iret_rdi db 0
+dq cr3_ctx
+times iret_rip-iret_rdi-8 db 0
+dq savectx_cr0
+dq 0x20
+dq 2
+dq after_read_cr3
+dq 0
+%else
 pokeq ist_noerrc, ist_after_read_cr3
 dq doreti_iret
 dq mov_rax_cr3
@@ -362,6 +405,7 @@ dq 0x20
 dq 0x102
 dq 0
 dq 0
+%endif
 
 align 16
 dq 0
@@ -385,6 +429,13 @@ dq after_read_cr3
 dq 0
 
 after_read_cr3:
+%ifdef KELF_NO_TF
+memcpy restore_cr3, cr3_ctx+0x68, 8
+memcpy rsi_for_userspace, cr3_ctx+0x68, 8
+pokeq cr3_ctx+0x68, uelf_cr3
+pokeq cr3_ctx+0x28, prepare_for_userspace
+write_cr3_from_ctx
+%else
 memcpy restore_cr3, regs_stash_for_read_cr3+iret_rax, 8
 memcpy rsi_for_userspace, regs_stash_for_read_cr3+iret_rax, 8
 pokeq ist_noerrc, ist_after_write_cr3
@@ -397,6 +448,7 @@ dq 0x20
 dq 0x102
 dq 0
 dq 0
+%endif
 
 align 16
 dq 0
@@ -452,6 +504,21 @@ dq after_userspace
 dq 0
 after_userspace:
 pokeq ist_errc, errc_iret_frame+40
+%ifdef KELF_NO_TF
+; The continuation is [ist_after_restore_cr3_rsp] so UELF's CR0 enter hook still redirects it.
+memcpy cr3_ctx+0x68, restore_cr3, 8
+memcpy cr3_ctx+0x28, ist_after_restore_cr3_rsp, 8
+write_cr3_from_ctx
+
+align 16
+cr3_ctx:
+times 0x180 db 0
+times 16 dq 0
+cr3_ctx_scratch_stack:
+dq 0
+restore_cr3:
+dq 0
+%else
 pokeq ist_noerrc, ist_after_restore_cr3
 dq justreturn_pop
 dq 0
@@ -463,6 +530,7 @@ dq 0x20
 dq 0x102
 dq 0
 dq 0
+%endif
 
 align 16
 dq 0

@@ -1593,6 +1593,15 @@ uint64_t bench(void)
 #define INT1_IST_INDEX 4
 #define INT3_IST_INDEX 7
 
+#if KSTUFF_KELF_NO_TF
+static volatile int kelf_test_traps;
+static void kelf_test_trap(int sig)
+{
+    (void)sig;
+    kelf_test_traps++;
+}
+#endif
+
 int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 {
     klog_printf("kstuff-ng: core_main entry\n");
@@ -1721,9 +1730,28 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
 #endif
 
-    klog_printf("kstuff-ng: DIAG H2 kmalloc loop start\n"); usleep(120000);
-    for(int i = 0; i < 0x300; i += 2)
+#if KSTUFF_RIK_PROBE
+    klog_printf("kstuff-ng: RIK probe start\n"); usleep(150000);
+    int rik = r0gdb_rik_probe();
+    klog_printf("kstuff-ng: RIK probe done rc=%d, exiting early\n", rik); usleep(150000);
+    return 1;
+#endif
+
+    /* H2 kmalloc loop is the FIRST r0gdb_kfncall: it also installs r0gdb's
+       debug-IDT handler + set_trace + a getpid trampoline, so a crash here can
+       be malloc's address OR the trace/sysent path. Print the absolutized
+       offsets and isolate the first call from the rest. */
+    klog_printf("kstuff-ng: DIAG H2 kmalloc loop start; kdata_base=0x%lx malloc=0x%lx M_something=0x%lx sysents=0x%lx idt=0x%lx\n",
+        (unsigned long)kdata_base, (unsigned long)offsets.malloc, (unsigned long)offsets.M_something,
+        (unsigned long)offsets.sysents, (unsigned long)offsets.idt); usleep(150000);
+    klog_printf("kstuff-ng: DIAG H2a calling first r0gdb_kmalloc(0x100)\n"); usleep(150000);
+    uint64_t first_kmalloc = r0gdb_kmalloc(0x100);
+    klog_printf("kstuff-ng: DIAG H2b first r0gdb_kmalloc returned 0x%lx\n", (unsigned long)first_kmalloc); usleep(150000);
+    for(int i = 2; i < 0x300; i += 2)
+    {
         r0gdb_kmalloc(0x100);
+        if((i % 64) == 0) { klog_printf("kstuff-ng: DIAG H2loop i=%d ok\n", i); usleep(20000); }
+    }
     klog_printf("kstuff-ng: DIAG H3 kmalloc loop done\n"); usleep(120000);
     kmalloc_add_block(KMALLOC_CHUNK_SIZE);
     uint64_t comparison_table_base = (uint64_t)kmalloc(131072);
@@ -1761,10 +1789,12 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         die();
     uint64_t kernel_dmap = get_dmap_base();
     uint64_t kernel_cr3 = r0gdb_read_cr3();
+    klog_printf("kstuff-ng: DIAG H6 dmap=0x%lx cr3=0x%lx\n", (unsigned long)kernel_dmap, (unsigned long)kernel_cr3); usleep(120000);
     uint64_t uelf_pml4 = find_empty_pml4_index(0);
     uint64_t dmem_pml4 = find_empty_pml4_index(1);
     if(uelf_pml4 == UINT64_MAX || dmem_pml4 == UINT64_MAX)
         die();
+    klog_printf("kstuff-ng: DIAG H7 pml4 slots uelf=%lu dmem=%lu\n", (unsigned long)uelf_pml4, (unsigned long)dmem_pml4); usleep(120000);
     uint64_t uelf_virt_base = (uelf_pml4 << 39) | (-1ull << 48);
     uint64_t dmem_virt_base = (dmem_pml4 << 39) | (-1ull << 48);
     uint64_t shared_area_user = uelf_virt_base + UELF_SHARED_AREA_OFFSET;
@@ -1785,6 +1815,10 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         ".uelf_cr3"+zero,
         ".uelf_entry"+zero,
         ".fwver"+zero,
+#if KSTUFF_KELF_NO_TF
+        "savectx_cr0"+zero,
+        "resumectx_cr3"+zero,
+#endif
 #define KDATA_OFFSET(x) (#x)+zero,
 #define ABSOLUTE_OFFSET(x) (#x)+zero,
 #define OPTIONAL_KDATA_OFFSET(x) (#x)+zero,
@@ -1810,6 +1844,11 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         0x1235,                // .uelf_cr3
         0x1236,                // .uelf_entry
         fwver,                 // .fwver
+#if KSTUFF_KELF_NO_TF
+        // savectx/resumectx sit in the entry region whose layout matches across 14.xx.
+        kdata_base - 0xa95c0d, // savectx_cr0
+        kdata_base - 0xa95a28, // resumectx_cr3
+#endif
 #define KDATA_OFFSET(x) offsets.x,
 #define ABSOLUTE_OFFSET(x) offsets.x,
 #define OPTIONAL_KDATA_OFFSET(x) offsets.x,
@@ -1862,7 +1901,9 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         kelf_bases[cpu] = (uint64_t)kelf;
         kelf_entries[cpu] = (uint64_t)entry;
     }
-    r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) | 0x100);
+    klog_printf("kstuff-ng: DIAG H8 kelf/uelf built for all cpus; installing IDT/TSS hooks\n"); usleep(120000);
+    if(!r0gdb_rop_mode())
+        r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) | 0x100);
 
     uint64_t iret = offsets.doreti_iret;
     kmemcpy((char*)(IDT+16*2), (char*)&iret, 2);
@@ -1891,6 +1932,26 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         kmemcpy((char*)TSS(cpu)+28+INT3_IST_INDEX*8, (char*)entry+40, 8);
 #endif
     }
+
+    klog_printf("kstuff-ng: DIAG H9 IDT/TSS hooks installed (int1/int13%s)\n",
+#ifdef USE_INT3_SYSCALL_HOOK
+        "/int3"
+#else
+        ""
+#endif
+    ); usleep(120000);
+
+#if KSTUFF_KELF_NO_TF
+    // A user int3 goes through KELF (CR3 swaps) and UELF without touching the syscall-table hook, so it splits a KELF fault from a bad jmp_int3.
+    {
+        struct sigaction trap_sa = {0};
+        trap_sa.sa_handler = kelf_test_trap;
+        sigaction(SIGTRAP, &trap_sa, 0);
+        klog_printf("kstuff-ng: DIAG H9a user int3 through kelf/uelf\n"); usleep(120000);
+        __asm__ volatile("int3");
+        klog_printf("kstuff-ng: DIAG H9b user int3 came back, SIGTRAP seen=%d\n", kelf_test_traps); usleep(120000);
+    }
+#endif
 
     //kmemzero((char*)(IDT+16*1), 16);
 
@@ -1962,6 +2023,9 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         *((uint64_t*)(shellcore_ps5_sv_table + sizeof(struct sysent) * syscall + __builtin_offsetof(struct sysent, sy_call))) = offsets.syscall_cfi_table_jmp_int3;
     }
 
+    klog_printf("kstuff-ng: DIAG H10 sysent tables copied+patched (ps4=%d ps5=%d bytes, jmp_int3=0x%lx)\n",
+        ps4_sv_table_size, ps5_sv_table_size, (unsigned long)offsets.syscall_cfi_table_jmp_int3); usleep(120000);
+
     uint64_t fake_ps4_sv_table = (uint64_t)kmalloc(ps4_sv_table_size);
     uint64_t fake_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
     uint64_t fake_shellcore_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
@@ -1978,9 +2042,14 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     munmap(ps5_sv_table, ps5_sv_table_size);
     munmap(shellcore_ps5_sv_table, ps5_sv_table_size);
 
+    klog_printf("kstuff-ng: DIAG H11 fake sysent tables in kernel; swapping sysentvec (hooks go live)\n"); usleep(120000);
     if(copyin(offsets.sysentvec_ps4 + sv_table, &fake_ps4_sv_table, 8) != 8 ||
        copyin(offsets.sysentvec + sv_table, &fake_ps5_sv_table, 8) != 8)
         die();
+    klog_printf("kstuff-ng: DIAG H12 sysentvec swapped; calling hooked getppid\n"); usleep(120000);
+    // getppid is hooked, so this drives our own syscall through jmp_int3 -> kelf int3 -> uelf and back.
+    int hooked_ppid = getppid();
+    klog_printf("kstuff-ng: DIAG H13 hooked getppid returned %d\n", hooked_ppid); usleep(120000);
 
     char* fake_shellcore_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0); // not actual size
     if (fake_shellcore_sysentvec == MAP_FAILED)
@@ -2005,12 +2074,14 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 
     if(copyin(shellcore_proc + offsets.p_sysent, &fake_sysentvec_for_shellcore, 8) != 8)
         die();
+    klog_printf("kstuff-ng: DIAG H14 shellcore sysentvec swapped (pid %d)\n", shellcore_pid); usleep(120000);
 #else
     copyin(offsets.sysentvec + 14, &(const uint16_t[1]){0xdeb7}, 2); //native sysentvec
     copyin(offsets.sysentvec_ps4 + 14, &(const uint16_t[1]){0xdeb7}, 2); //ps4 sysentvec
 #endif
     copyin(offsets.crypt_singleton_array + 11*8 + 2*8 + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt xts
     copyin(offsets.crypt_singleton_array + 11*8 + 9*8 + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt hmac
+    klog_printf("kstuff-ng: DIAG H15 crypt singletons poisoned (#GP hooks live)\n"); usleep(120000);
 
     // Restore the regular SIGTRAP handler after r0gdb tracing.
     struct sigaction sa;
@@ -2019,6 +2090,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 
     copyin(IDT+16*9+5, "\x8e", 1);
     copyin(IDT+16*179+5, "\x8e", 1);
+    klog_printf("kstuff-ng: DIAG H16 int9/int179 gates closed to userland; shellcore patches next\n"); usleep(120000);
 
     if (shellcore_patches)
     {

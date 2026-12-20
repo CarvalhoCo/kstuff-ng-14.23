@@ -13,7 +13,13 @@ CFLAGS += -MMD -MP
 FPKG_FW_14_PLUS ?= 0
 FPKG_RESUME_TIMEOUT_US ?= 60000000
 KSTUFF_OBS ?= 0
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US)
+KSTUFF_RIK_PROBE ?= 0
+# 14.xx: build the KELF trap path without ring-0 single-step (the hypervisor never returns a kernel #DB)
+KSTUFF_KELF_NO_TF ?= 0
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF)
+ifneq ($(KSTUFF_KELF_NO_TF),0)
+KELF_ASFLAGS := -DKELF_NO_TF
+endif
 
 ifneq ($(KSTUFF_OBS),0)
 ifneq ($(KSTUFF_OBS),1)
@@ -85,7 +91,7 @@ src/structs.inc: src/structs-ps5.inc
 	cp $< $@
 
 src/kelf.o: src/kelf.asm src/structs.inc
-	$(YASM) -f elf64 -g dwarf2 $< -o $@
+	$(YASM) -f elf64 -g dwarf2 $(KELF_ASFLAGS) $< -o $@
 
 src/kelf: src/kelf.o
 	$(HOSTCC) -nostdlib -shared $< -o $@
