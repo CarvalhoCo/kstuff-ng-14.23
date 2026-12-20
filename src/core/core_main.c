@@ -26,6 +26,7 @@
 
 __attribute__((noreturn)) void die(int line)
 {
+    klog_printf("kstuff-ng: DIAG die() at core_main.c line %d\n", line);
     notify("problem encountered on core_main.c line %d", line);
     r0gdb_cleanup();
     asm volatile("ud2");
@@ -1618,31 +1619,58 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
     klog_printf("kstuff-ng: kekcall ok\n");
 
+#ifdef KSTUFF_BISECT_VARIANT_A
+    /* --- ASYNC-BISECT VARIANT A: skip all copyouts/IDT/fwver. --- */
+    for(int hb = 0; hb < 30; hb++)
+    {
+        klog_printf("kstuff-ng: DIAG EARLYRET heartbeat t=%dms\n", hb*100);
+        usleep(100000);                 /* 30 * 100ms = 3s window, no kernel-exec in between */
+    }
+    klog_printf("kstuff-ng: DIAG EARLYRET survived 3s; aborting (nothing else installed)\n");
+    return 1;                           /* abort cleanly: no further kstuff install */
+    /* --- end Variant A --- */
+#endif
+
     size_t n_shellcore_patches;
     const struct shellcore_patch* shellcore_patches = get_shellcore_patches(&n_shellcore_patches);
+    klog_printf("kstuff-ng: DIAG shellcore_patches n=%zu ptr=%p\n", n_shellcore_patches, (void*)shellcore_patches);
+    usleep(120000);
     if(n_shellcore_patches && !shellcore_patches)
     {
         notify("your firmware is not supported (shellcore)");
         return 1;
     }
 
+    klog_printf("kstuff-ng: DIAG TSS read start: TSS(0)=0x%lx read_addr=0x%lx\n", (unsigned long)TSS(0), (unsigned long)(TSS(0)+28+4*8));
+    usleep(120000);
     uint64_t percpu_ist4[NCPUS];
     for(int cpu = 0; cpu < NCPUS; cpu++)
         if(copyout(&percpu_ist4[cpu], TSS(cpu)+28+4*8, 8) != 8)
             die();
+    klog_printf("kstuff-ng: DIAG TSS read ok; IDT read start: IDT=0x%lx\n", (unsigned long)IDT);
+    usleep(120000);
     uint64_t int1_handler;
     if(copyout(&int1_handler, IDT+16*1, 2) != 2 ||
        copyout((char*)&int1_handler + 2, IDT+16*1+6, 6) != 6)
         die();
+    klog_printf("kstuff-ng: DIAG IDT int1 ok\n");
+    usleep(120000);
     uint64_t int3_handler;
+    klog_printf("kstuff-ng: DIAG int3 read start addr=0x%lx\n", (unsigned long)(IDT+16*3)); usleep(120000);
     if(copyout(&int3_handler, IDT+16*3, 2) != 2 ||
        copyout((char*)&int3_handler + 2, IDT+16*3+6, 6) != 6)
         die();
+    klog_printf("kstuff-ng: DIAG int3 ok\n"); usleep(120000);
     uint64_t int13_handler;
+    klog_printf("kstuff-ng: DIAG int13 read start addr=0x%lx\n", (unsigned long)(IDT+16*13)); usleep(120000);
     if(copyout(&int13_handler, IDT+16*13, 2) != 2 ||
        copyout((char*)&int13_handler + 2, IDT+16*13+6, 6) != 6)
         die();
+    klog_printf("kstuff-ng: DIAG int13 ok\n"); usleep(120000);
+    klog_printf("kstuff-ng: DIAG IDT int1/3/13 read ok; getting fwver\n");
     uint64_t fwver = r0gdb_get_fw_version() >> 16;
+    klog_printf("kstuff-ng: DIAG fwver got\n"); usleep(120000);
+    klog_printf("kstuff-ng: DIAG fwver=0x%lx; entering CFI/int3-hook setup\n", (unsigned long)fwver);
 
 #ifdef USE_INT3_SYSCALL_HOOK
     int is_kit = sceKernelIsTestKit() || sceKernelIsDevKit();
