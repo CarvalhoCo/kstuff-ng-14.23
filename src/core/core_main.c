@@ -1542,9 +1542,12 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
                                   - shellcore_base))
         return shellcore_fpkg_fail("fpkg scope: invalid ShellCore text segment");
     uint64_t text_end = shellcore_base + mod_info.segments[0].size;
+    klog_printf("kstuff-ng: DIAG S1 shellcore pid=%d base=0x%lx size=0x%lx\n", pid,
+        (unsigned long)shellcore_base, (unsigned long)mod_info.segments[0].size); usleep(120000);
     uint64_t cr3, dmap;
     if(get_proc_cr3(pid, &cr3, &dmap))
         return -1;
+    klog_printf("kstuff-ng: DIAG S2 shellcore cr3=0x%lx\n", (unsigned long)cr3); usleep(120000);
 
     struct shellcore_locked_pages locked = {0};
 
@@ -1558,15 +1561,20 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
         if(lock_shellcore_range(pid, shellcore_base + patches[i].offset,
                                 patches[i].sz, &locked))
             return -1;
+        klog_printf("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu\n", (unsigned long)i,
+            (unsigned long)patches[i].offset, (unsigned long)patches[i].sz); usleep(60000);
         if(phys_copyin(shellcore_base + patches[i].offset, patches[i].data, patches[i].sz, dmap, cr3))
             return -1;
     }
+    klog_printf("kstuff-ng: DIAG S4 %lu inline patches written; fpkg hook next\n", (unsigned long)n_patches); usleep(120000);
     if(install_fpkg_hook
     && install_shellcore_fpkg_hook(pid, shellcore_base, text_end,
                                   dmap, cr3, &locked))
         return -1;
+    klog_printf("kstuff-ng: DIAG S5 fpkg hook installed; power hooks next\n"); usleep(120000);
     if(install_shellcore_power_hooks(pid, shellcore_base, text_end, dmap, cr3, &locked))
         return -1;
+    klog_printf("kstuff-ng: DIAG S6 power hooks installed\n"); usleep(120000);
     return 0;
 }
 
@@ -2092,6 +2100,11 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     copyin(IDT+16*179+5, "\x8e", 1);
     klog_printf("kstuff-ng: DIAG H16 int9/int179 gates closed to userland; shellcore patches next\n"); usleep(120000);
 
+#if KSTUFF_DIAG_SKIP_SHELLCORE
+    // Leaves only the kernel hooks live, to measure their stability apart from the ShellCore patch set.
+    klog_printf("kstuff-ng: DIAG H17 skipping shellcore patches; hooks live, exiting\n"); usleep(120000);
+    shellcore_patches = 0;
+#endif
     if (shellcore_patches)
     {
         if (patch_shellcore(shellcore_patches, n_shellcore_patches))
