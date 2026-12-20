@@ -29,6 +29,8 @@
 %define fpu_cr0_deferred_offset (fpu_cr0_scratch_offset+0x60)
 %define trap_frame_extended_size (fpu_cr0_deferred_offset+8)
 %define fpu_cr0_fast_enter_stack_offset 3072
+%define gadget_ret_stack_offset 0x1800
+%define gadget_ctx_offset 0x1810
 
 %if 0
 ; TODO(FW_PORT): verify these kernel structure offsets in the new kernel

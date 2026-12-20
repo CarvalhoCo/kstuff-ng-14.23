@@ -608,6 +608,81 @@ enum run_gadget_result
     RUN_GADGET_RESULT_FULL,
 };
 
+#if KSTUFF_KELF_NO_TF
+extern char nop_ret[];
+
+/* #BP rip of a completed gadget, learned from a bare ret because 14.xx kernel text is execute-only. */
+static uint64_t gadget_int3_rip;
+
+/* Runs regs without TF on the KELF return stack (nop_ret, jmp_int3) and checks that the #BP came from it. */
+static int run_ret_gadget_once(uint64_t* regs, uint64_t* just_return,
+                               uint64_t frame[NREGS + 1])
+{
+    const uint64_t stack = trap_frame + gadget_ret_stack_offset;
+    regs[EFLAGS] = 2;
+    regs[RSP] = stack;
+    regs[SS] = 0;
+    if(copy_to_trap_frame_cached(regs, NREGS * sizeof(*regs)))
+        return EFAULT;
+    *just_return = yield();
+    if(copy_from_trap_frame_cached(frame, (NREGS + 1) * sizeof(*frame)))
+        return EFAULT;
+    /* The gadget's ret and nop_ret pop exactly two slots; any other trap or stack means the gadget faulted. */
+    if(frame[NREGS] != 3 || frame[CS] != 0x20
+    || frame[RSP] != stack + 2 * sizeof(uint64_t))
+        return EFAULT;
+    return 0;
+}
+
+static int learn_gadget_int3_rip(void)
+{
+    uint64_t regs[NREGS] = { [RIP] = (uint64_t)nop_ret, [CS] = 0x20 };
+    uint64_t frame[NREGS + 1];
+    uint64_t just_return;
+    if(run_ret_gadget_once(regs, &just_return, frame))
+        return EFAULT;
+    gadget_int3_rip = frame[RIP];
+    return 0;
+}
+
+static __attribute__((noinline)) int run_gadget_result_checked(
+    uint64_t* regs, enum run_gadget_result result, uint64_t* rax)
+{
+    METRIC_INC(run_gadget_calls);
+    METRIC_TIME_START(start_cycles);
+#define RETURN_RUN_GADGET(value) do { \
+    int _run_gadget_result = (value); \
+    if(_run_gadget_result) \
+        METRIC_INC(run_gadget_failures); \
+    METRIC_TIME(run_gadget_cycles_total, run_gadget_cycles_max, start_cycles); \
+    return _run_gadget_result; \
+} while(0)
+    if(!gadget_int3_rip && learn_gadget_int3_rip())
+        RETURN_RUN_GADGET(EFAULT);
+    uint64_t frame[NREGS + 1];
+    uint64_t just_return;
+    if(run_ret_gadget_once(regs, &just_return, frame)
+    || frame[RIP] != gadget_int3_rip)
+        RETURN_RUN_GADGET(EFAULT);
+    if(result == RUN_GADGET_RESULT_NONE)
+        RETURN_RUN_GADGET(0);
+
+    uint64_t jr_frame[5];
+    if(copy_from_just_return_cached(jr_frame, just_return, sizeof(jr_frame)))
+        RETURN_RUN_GADGET(EFAULT);
+    if(result == RUN_GADGET_RESULT_RAX)
+    {
+        *rax = jr_frame[4];
+        RETURN_RUN_GADGET(0);
+    }
+    memcpy(regs, frame, NREGS * sizeof(*regs));
+    regs[RDX] = jr_frame[2];
+    regs[RCX] = jr_frame[3];
+    regs[RAX] = jr_frame[4];
+    RETURN_RUN_GADGET(0);
+#undef RETURN_RUN_GADGET
+}
+#else
 static __attribute__((noinline)) int run_gadget_result_checked(
     uint64_t* regs, enum run_gadget_result result, uint64_t* rax)
 {
@@ -651,6 +726,7 @@ static __attribute__((noinline)) int run_gadget_result_checked(
     RETURN_RUN_GADGET(0);
 #undef RETURN_RUN_GADGET
 }
+#endif
 
 __attribute__((noinline)) int run_gadget_checked(uint64_t* regs)
 {
@@ -681,9 +757,31 @@ extern char pop_all_iret[];
 extern char doreti_iret[];
 extern char syscall_after[];
 
+#if KSTUFF_KELF_NO_TF
+extern char savectx_cr0[];
+
+/* savectx entered at its CR0 read is ret-terminated; it stores CR0-CR4 and a fixed MSR set into the KELF gadget ctx. */
+static int savectx_read_checked(size_t offset, uint64_t* value)
+{
+    const uint64_t ctx = trap_frame + gadget_ctx_offset;
+    uint64_t regs[NREGS] = {
+        [RIP] = (uint64_t)savectx_cr0, 0x20, 2, 0, 0,
+        [RDI] = ctx,
+    };
+    if(run_gadget_no_result_checked(regs))
+        return EFAULT;
+    return copy_u64_from_kernel(value, ctx + offset);
+}
+#endif
+
 int read_dbgregs_checked(uint64_t* dr)
 {
     METRIC_INC(dbg_read_calls);
+#if KSTUFF_KELF_NO_TF
+    /* Debug registers are only reachable through single-step gadgets, and a kernel #DB is fatal on 14.xx. */
+    (void)dr;
+    return EFAULT;
+#endif
     uint64_t regs[NREGS] = { [RIP] = (uint64_t)dr2gpr_start, 0x20, 2, 0, 0, [R8] = 0xdeadbeefdeadbeef };
     if(run_gadget_checked(regs))
         return EFAULT;
@@ -712,6 +810,11 @@ int write_dbgregs_checked(const uint64_t* dr)
                    "cpu_switch scratch overlaps the iret frame");
 
     METRIC_INC(dbg_write_calls);
+#if KSTUFF_KELF_NO_TF
+    /* Same as read_dbgregs_checked: an armed kernel DR breakpoint would raise a #DB that never returns. */
+    (void)dr;
+    return EFAULT;
+#endif
     METRIC_INC(dbg_write_chain_calls);
     METRIC_INC(dbg_write_elided_gadgets);
 
@@ -808,6 +911,23 @@ int install_dbgregs_checked(const uint64_t* dr,
 int rdmsr(uint32_t which, uint64_t* ans)
 {
     METRIC_INC(msr_read_calls);
+#if KSTUFF_KELF_NO_TF
+    /* The identical 14.xx entry region has no ret-terminated generic RDMSR, so only savectx's MSR set is readable. */
+    size_t offset;
+    switch(which)
+    {
+    case 0xc0000100: offset = 0x40; break; /* FS_BASE */
+    case 0xc0000101: offset = 0x48; break; /* GS_BASE */
+    case 0xc0000102: offset = 0x50; break; /* KERNEL_GS_BASE */
+    case 0xc0000080: offset = 0x120; break; /* EFER */
+    case 0xc0000081: offset = 0x128; break; /* STAR */
+    case 0xc0000082: offset = 0x130; break; /* LSTAR */
+    case 0xc0000083: offset = 0x138; break; /* CSTAR */
+    case 0xc0000084: offset = 0x140; break; /* SFMASK */
+    default: return 0;
+    }
+    return !savectx_read_checked(offset, ans);
+#else
     uint64_t regs[NREGS] = {
         [RIP] = (uint64_t)rdmsr_start, 0x20, 0x102, 0, 0,
         [RCX] = which,
@@ -818,6 +938,7 @@ int rdmsr(uint32_t which, uint64_t* ans)
         return 0;
     *ans = regs[RDX] << 32 | (uint32_t)regs[RAX];
     return 1;
+#endif
 }
 
 int wrmsr(uint32_t which, uint64_t value)
@@ -852,10 +973,14 @@ static int cr0_chain_available(void)
 static int read_cr0_checked(uint64_t* cr0)
 {
     METRIC_INC(cr0_read_calls);
+#if KSTUFF_KELF_NO_TF
+    return savectx_read_checked(0x58, cr0) ? EFAULT : 0;
+#else
     uint64_t regs[NREGS] = {
         [RIP] = (uint64_t)mov_rax_cr0, 0x20, 0x102, 0, 0,
     };
     return run_gadget_capture_rax_checked(regs, cr0) ? EFAULT : 0;
+#endif
 }
 
 static int read_cr0_clear_ts_legacy_checked(uint64_t* cr0)

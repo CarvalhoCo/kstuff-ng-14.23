@@ -91,7 +91,7 @@ src/core/%.o: src/core/%.c $(BUILD_CONFIG)
 src/structs.inc: src/structs-ps5.inc
 	cp $< $@
 
-src/kelf.o: src/kelf.asm src/structs.inc
+src/kelf.o: src/kelf.asm src/kelf_notf.inc src/structs.inc $(BUILD_CONFIG)
 	$(YASM) -f elf64 -g dwarf2 $(KELF_ASFLAGS) $< -o $@
 
 src/kelf: src/kelf.o
@@ -232,7 +232,7 @@ src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
 	  $(UELF_OPT) $(UELF_ARCH) -g -Iinclude -iquote $(MODULE) -isystem $(BSD_HDRS) -isystem $(ISA_L)/include \
 	  -nostdinc -nostdlib -mgeneral-regs-only -fno-stack-protector -fPIE -fPIC \
 	  -shared -fvisibility=hidden -ffreestanding src/uelf/crt.o \
-	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) $(wildcard src/uelf/*.c) \
+	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) $(wildcard src/uelf/*.c) \
 	  $(BEARSSL_LIB) $(ISAL_LIB) \
 	  -o $@ -Wl,-z,max-page-size=4096
 

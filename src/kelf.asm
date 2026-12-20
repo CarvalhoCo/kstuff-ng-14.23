@@ -115,10 +115,10 @@ dq 0
 dq nop_ret ; executed by ret, or consumed as rbp by pop rbp; ret
 %endmacro
 %endif
-
-; Switch back to the UELF address space and resume the suspended yield().
-; This is instantiated for both CR0 stacks so neither path needs a stack-pivot
-; gadget whose offset and epilogue would add another firmware dependency.
+%ifdef KELF_NO_TF
+%include "kelf_notf.inc"
+%else
+; Switch back to the UELF address space and resume the suspended yield(); shared by both CR0 stacks so no stack-pivot gadget is needed.
 %macro return_to_uelf 0
 pokeq ist_noerrc, ist_after_write_cr3
 dq justreturn_pop
@@ -131,7 +131,7 @@ dq 0x102
 dq 0
 dq 0
 %endmacro
-
+%endif
 ; cmpb ptr1, ptr2, is_less, is_equal, is_greater
 %macro cmpb 5
 memcpy %%poke1+iret_rsi+9, (%1), 1
@@ -636,9 +636,9 @@ dq 0
 times fpu_cr0_scratch_offset-($-regs_for_exit) db 0
 times 0x28 db 0
 
-; Place the one-shot #DB register stash so its RAX slot aliases the capture
-; helper's saved-CR0 slot at scratch+0x58.  This avoids a separate KELF memcpy;
-; the remaining saved registers land only in result padding and reserved space.
+; The one-shot #DB register stash's RAX slot aliases the saved-CR0 slot at scratch+0x58, avoiding a KELF memcpy.
+; The remaining saved registers land only in result padding and reserved space.
+%ifndef KELF_NO_TF
 fpu_cr0_regs_stash_after_read_cr0:
 times iret_rip db 0
 dq nop_ret
@@ -646,11 +646,11 @@ dq 0x20
 dq 2
 dq fpu_cr0_after_read_cr0
 dq 0
-
-; Fast CR0 enter service.  UELF redirects the post-CR3 continuation here for
-; exactly one yield.  Reset that hook, single-step only MOV RAX,CR0, save its
-; result, then enter the validated clear/write continuation.  The dedicated
-; #DB continuation avoids a second KELF -> UELF -> KELF round trip.
+%endif
+; Fast CR0 enter service, armed by UELF for one yield; single-stepping MOV RAX,CR0 here saves a KELF -> UELF -> KELF round trip.
+%ifdef KELF_NO_TF
+fpu_cr0_fast_enter_notf
+%else
 times fpu_cr0_fast_enter_stack_offset-($-regs_for_exit) db 0
 fpu_cr0_fast_enter_stack:
 pokeq ist_after_restore_cr3_rsp, return_to_caller
@@ -687,3 +687,4 @@ dq 0x20
 dq 2
 dq regs_for_exit+fpu_cr0_enter_stack_offset+8
 dq 0
+%endif
