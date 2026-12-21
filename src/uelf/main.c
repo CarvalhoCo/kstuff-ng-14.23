@@ -283,8 +283,16 @@ static int try_handle_gp_probe(uint64_t* regs)
 {
     int reg = -1;
     for(int i = 0; i <= R15; i++)
-        if(regs[i] == KSTUFF_GP_PROBE_POISON)
+        if(regs[i] == KSTUFF_GP_PROBE_POISON
+#if KSTUFF_FPKG_P2
+        || regs[i] == KSTUFF_IDX_LOCK_POISON || regs[i] == KSTUFF_IDX_LOCK_HELD
+#endif
+        )
             reg = i;
+#if KSTUFF_FPKG_P2
+    if(reg >= 0 && regs[reg] != KSTUFF_GP_PROBE_POISON)
+        return fpkg_p2_handle_idx_lock_gp(regs, reg);
+#endif
     if(reg < 0 || !shared_area.gp_probe.lock)
         return 0;
     uint64_t phys, limit;

@@ -17,8 +17,10 @@ int is_fpkg_trap_rip(uint64_t rip);
 int try_handle_fpkg_trap(uint64_t* regs);
 int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr);
 #if KSTUFF_FPKG_P2
-enum { SYSCALL_EXIT_FPKG_P2_DISARM = 1 };
+enum { SYSCALL_EXIT_FPKG_P2_DISARM = 1, SYSCALL_EXIT_FPKG_P2_RESERVE = 2 };
 int fpkg_p2_hijack_lock_return(const uint64_t* regs, uint64_t td);
+int fpkg_p2_handle_idx_lock_gp(uint64_t* regs, int reg);
+void fpkg_p2_reserve_indices(void);
 int try_handle_fpkg_p2_return(uint64_t* regs);
 void fpkg_p2_rearm(void);
 void fpkg_p2_disarm(void);

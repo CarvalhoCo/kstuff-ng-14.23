@@ -1207,6 +1207,8 @@ void handle_utils_trap(uint64_t* regs, uint32_t trapno)
 #if KSTUFF_FPKG_P2
         if(tail[1] & SYSCALL_EXIT_FPKG_P2_DISARM)
             fpkg_p2_disarm();
+        if(tail[1] & SYSCALL_EXIT_FPKG_P2_RESERVE)
+            fpkg_p2_reserve_indices();
 #endif
         regs[RSP] += FRAME_QWORDS * sizeof(uint64_t);
         regs[RIP] = tail[8];

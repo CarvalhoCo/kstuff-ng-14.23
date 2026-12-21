@@ -98,6 +98,7 @@ int main(void)
     // UELF can't klog, so relay the lock-owner probe record from the shared area.
 #if KSTUFF_FPKG_P2
     uint64_t p2_seen[4] = {0};
+    uint64_t idx_seen[5] = {0};
 #endif
     for(uint64_t seen = 0;;)
     {
@@ -127,6 +128,21 @@ int main(void)
             klog_printf("kstuff-ng: DIAG P2 armed=%lu hijacks=%lu pending=%lu emulated=%lu last_fail=0x%lx\n",
                 (unsigned long)probe.armed, (unsigned long)probe.p2_hijacks, (unsigned long)probe.p2_pending,
                 (unsigned long)probe.p2_emulated, (unsigned long)probe.p2_last_failure);
+        }
+        if(have_probe
+        && (probe.idx_reserved != idx_seen[0] || probe.idx_gp_hits != idx_seen[1]
+         || probe.idx_emulated != idx_seen[2] || probe.idx_rereserved != idx_seen[3]
+         || probe.idx_last_failure != idx_seen[4]))
+        {
+            idx_seen[0] = probe.idx_reserved;
+            idx_seen[1] = probe.idx_gp_hits;
+            idx_seen[2] = probe.idx_emulated;
+            idx_seen[3] = probe.idx_rereserved;
+            idx_seen[4] = probe.idx_last_failure;
+            klog_printf("kstuff-ng: DIAG P2 idx reserved=0x%lx gp_hits=%lu emulated=%lu rereserved=%lu last_fail=0x%lx\n",
+                (unsigned long)probe.idx_reserved, (unsigned long)probe.idx_gp_hits,
+                (unsigned long)probe.idx_emulated, (unsigned long)probe.idx_rereserved,
+                (unsigned long)probe.idx_last_failure);
         }
 #endif
         sleep(1);

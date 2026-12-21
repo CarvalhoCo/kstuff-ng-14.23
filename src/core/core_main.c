@@ -2210,6 +2210,31 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
             klog_printf("kstuff-ng: DIAG FPKG P2 lock SblPfs:sx 0x%lx (armed per nmount)\n", (unsigned long)lock);
         else
             klog_printf("kstuff-ng: DIAG FPKG P2 lock publish failed\n");
+        // get_xts_index/get_cmac_index allocate from the bitmap at "kms"+0x88 under this sx; the 14.00 .data dump has it 0x10 below 14.22's lea target.
+        static const uint64_t kms_offsets[] = { 0x2821968, 0x2821978 };
+        uint64_t kms = 0;
+        for(size_t i = 0; i < sizeof(kms_offsets) / sizeof(kms_offsets[0]) && !kms; i++)
+        {
+            uint64_t candidate = kdata_base + kms_offsets[i];
+            uint64_t name = kread8(candidate);
+            uint64_t owner = kread8(candidate + 0x18);
+            // Indices 0..0x6f are never free (put rejects them), which pins the bitmap offset too.
+            // 14.22 keeps the "kms" literal at kdata+0x642289; staying inside the image never reads an unmapped page.
+            if(name >= kdata_base && name < kdata_base + 0x2800000
+            && (kread8(name) & 0xffffffff) == 0x00736d6b /* "kms\0" */
+            && !(kread8(candidate + 8) & 0x10) /* adaptive: owner-spin reads the poisoned owner */
+            && (owner == 1 || (owner >> 48) == 0xffff)
+            && kread8(candidate + 0x88) == 0
+            && !(kread8(candidate + 0x90) & 0xffffffffffffull))
+                kms = candidate;
+        }
+        uint64_t idx_lock = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe.idx_lock);
+        if(kms && copyin(idx_lock, &kms, 8) == 8)
+            klog_printf("kstuff-ng: DIAG FPKG P2 index lock kms 0x%lx (kdata+0x%lx) bitmap[3]=0x%lx [4]=0x%lx\n",
+                        (unsigned long)kms, (unsigned long)(kms - kdata_base),
+                        (unsigned long)kread8(kms + 0xa0), (unsigned long)kread8(kms + 0xa8));
+        else
+            klog_printf("kstuff-ng: DIAG FPKG P2 index lock not found; get/put index hooks off\n");
 #else
         if(word == 1 && copyin(gp_lock, &lock, 8) == 8 && copyin(lock + 0x18, &poison, 8) == 8)
             klog_printf("kstuff-ng: DIAG GP probe armed on SblPfs:sx 0x%lx\n", (unsigned long)lock);

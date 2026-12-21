@@ -39,12 +39,31 @@ struct kstuff_gp_probe
     uint64_t p2_emulated;
     /* Bitmask of the last failed P2 emulation (see fpkg.c), relayed to klog. */
     uint64_t p2_last_failure;
+    /* "kms" sx guarding the A53 key-index bitmap at +0x88; published by kstuff only after a name and bitmap check, 0 disables the index hooks. */
+    uint64_t idx_lock;
+    /* DMEM offsets of idx_lock+0x18 and of bitmap qword 3 (indices 0xc0..0xff, qword 4 follows on the same page). */
+    uint64_t idx_lock_word_pa;
+    uint64_t idx_bitmap_pa;
+    /* Bit 0/1/2: indices 0xfe/0xff/0x100 currently taken out of the allocator by kstuff. */
+    uint64_t idx_reserved;
+    uint64_t idx_gp_hits;
+    uint64_t idx_emulated;
+    /* Reserved indices a native put had freed and kstuff took back. */
+    uint64_t idx_rereserved;
+    /* Bitmask of the last index-hook failure (see fpkg.c), relayed to klog. */
+    uint64_t idx_last_failure;
 #endif
 };
 
 #if KSTUFF_FPKG_P2
 /* Planted over verifyImage's sx_xlock return slot; its `ret` then raises #GP. Tag differs from the 0xdeb6 lock and 0xdeb7 crypt poisons. */
 #define KSTUFF_FPKG_P2_TAG 0xdeb5c0ffee000000ull
+/* Planted in the free "kms" index-allocator sx while an FPKG nmount is in flight. */
+#define KSTUFF_IDX_LOCK_POISON 0xdeb4c0ffee000000ull
+/* get_xts_index/get_cmac_index return-slot tag; the low nibble names the getter so the real return survives lost bookkeeping. */
+#define KSTUFF_FPKG_P2_IDX_TAG 0xdeb3c0ffee000000ull
+/* Owner value while UELF itself holds "kms" to edit the bitmap; acquirers keep faulting until it is released, so it is never restored by the #GP handler. */
+#define KSTUFF_IDX_LOCK_HELD 0xdeb2c0ffee000000ull
 #endif
 #endif
 
@@ -74,7 +93,7 @@ struct kstuff_fpkg_scope
     uint64_t td;
     uint64_t state;
 #if KSTUFF_FPKG_P2
-    /* Stack slot holding KSTUFF_FPKG_P2_TAG for this thread, 0 when none is outstanding. */
+    /* Stack slot holding a P2 tag for this thread, 0 when none is outstanding; the hooked calls are sequential per thread, so one slot covers all three. */
     uint64_t p2_slot;
 #endif
 };
