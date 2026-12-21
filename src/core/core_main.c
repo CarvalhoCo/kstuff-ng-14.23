@@ -2241,7 +2241,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         // The offset comes from the 14.00 dump; on a firmware with a different .data layout this word belongs to something else, so prove it is the adaptive "SblPfs:sx".
         uint64_t name = kread8(lock);
         int lock_ok = name >= kdata_base && name < kdata_base + 0x2800000
-                   && kread8(name) == 0x733a736650626c53ull /* "SblPfs:s" */
+                   && kread8(name) == 0x733a7366506c6253ull /* "SblPfs:s" */
                    && (kread8(name + 8) & 0xffff) == 0x0078 /* "x\0" */
                    && !(kread8(lock + 8) & 0x10)
                    && (word == 1 || (word >> 48) == 0xffff);
