@@ -97,8 +97,15 @@ static void copyin_page_or_die(uint64_t dst, const uint64_t page[512])
 
 #define kmalloc my_kmalloc
 
+#if KSTUFF_KELF_NO_TF
+// Larger P2 UELF images likely overflow one 4 MiB block mid-install, so refill with smaller blocks and log each refill.
+static uint64_t mem_blocks[32];
+enum { KMALLOC_CHUNK_SIZE = 1 << 20 };
+#else
 static uint64_t mem_blocks[8];
 enum { KMALLOC_CHUNK_SIZE = 1 << 22 };
+#endif
+enum { KMALLOC_SLOTS = sizeof(mem_blocks) / sizeof(mem_blocks[0]) };
 
 static size_t align_up(size_t value, size_t alignment)
 {
@@ -110,10 +117,13 @@ static void kmalloc_add_block(size_t min_size)
     size_t block_size = align_up(min_size, 4096);
     if(block_size < KMALLOC_CHUNK_SIZE)
         block_size = KMALLOC_CHUNK_SIZE;
-    for(int i = 0; i < 8; i += 2)
+    for(int i = 0; i < KMALLOC_SLOTS; i += 2)
     {
         if(mem_blocks[i] || mem_blocks[i+1])
             continue;
+#if KSTUFF_KELF_NO_TF
+        klog_printf("kstuff-ng: DIAG KB add slot=%d size=0x%lx\n", i / 2, (unsigned long)block_size); usleep(60000);
+#endif
         /* The kernel allocator uses M_NOWAIT. Do not spin forever if memory
          * pressure prevents this pool from being allocated. */
         for(int attempt = 0; attempt < 32 && !mem_blocks[i]; attempt++)
@@ -125,6 +135,9 @@ static void kmalloc_add_block(size_t min_size)
         if(!mem_blocks[i])
             die();
         mem_blocks[i+1] = mem_blocks[i] + block_size;
+#if KSTUFF_KELF_NO_TF
+        klog_printf("kstuff-ng: DIAG KB slot=%d -> 0x%lx\n", i / 2, (unsigned long)mem_blocks[i]); usleep(60000);
+#endif
         return;
     }
     die();
@@ -133,7 +146,7 @@ static void kmalloc_add_block(size_t min_size)
 static void* kmalloc(size_t sz)
 {
     sz = align_up(sz, 16);
-    for(int i = 0; i < 8; i += 2)
+    for(int i = 0; i < KMALLOC_SLOTS; i += 2)
     {
         if(mem_blocks[i] + sz <= mem_blocks[i+1])
         {
@@ -143,7 +156,7 @@ static void* kmalloc(size_t sz)
         }
     }
     kmalloc_add_block(sz);
-    for(int i = 0; i < 8; i += 2)
+    for(int i = 0; i < KMALLOC_SLOTS; i += 2)
     {
         if(mem_blocks[i] + sz <= mem_blocks[i+1])
         {
