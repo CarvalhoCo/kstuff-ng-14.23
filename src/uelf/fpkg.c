@@ -1853,6 +1853,12 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
 enum {
     /* 14.22 verifyImage: `call sx_xlock` returns to 0x8048ec8e, the mailbox call to 0x8048ee44; the low region is identical on 14.00. */
     FPKG_P2_LOCK_RETURN_DELTA = 0x1b6,
+    /* 14.22 sceSblPfsClearKey: `call sx_xlock` returns to 0x80490088, 0x259 before clear_key_missing (0x804902e1) and 0x386 before the first mailbox lr (0x8049040e). */
+    FPKG_P2_CLEAR_LOCK_RETURN_DELTA = 0x259,
+    FPKG_P2_CLEAR_MAILBOX_LR_DELTA = 0x386,
+    /* ClearKey frame at its lock return: 5 pushes + `sub rsp,0x98`, and the key handle slot still holds -1. */
+    FPKG_P2_CLEAR_FRAME = 0x28 + 0x98,
+    FPKG_P2_CLEAR_HANDLE = -0xb8,
     FPKG_P2_MAX_FRAMES = 8,
     FPKG_P2_MAX_STACK_SPAN = 0x8000,
     FPKG_SUPERBLOCK_CAPACITY = 0x3000,
@@ -1875,6 +1881,10 @@ enum {
     FPKG_P2_FAIL_PAIR = 1 << 9,
     FPKG_P2_FAIL_COPY = 1 << 10,
     FPKG_P2_FAIL_SCOPE = 1 << 11,
+    /* ClearKey return: bookkeeping lost (stock ran), frame not the verified shape (stock ran), or no outstanding pair to release (still emulated). */
+    FPKG_P2_FAIL_CLEAR_SCOPE = 1 << 12,
+    FPKG_P2_FAIL_CLEAR_FRAME = 1 << 13,
+    FPKG_P2_FAIL_CLEAR_UNTRACKED = 1 << 14,
 };
 
 static uint64_t fpkg_p2_lock_return(void)
@@ -1886,6 +1896,19 @@ static uint64_t fpkg_p2_lock_return(void)
         return 0;
     return (uint64_t)sceSblServiceMailbox_lr_verifyImage
          - FPKG_P2_LOCK_RETURN_DELTA;
+}
+
+static uint64_t fpkg_p2_clear_lock_return(void)
+{
+    if(!fpkg_p2_lock_return())
+        return 0;
+    // Two independent offsets must agree, so a wrong 14_xx.h entry disables the hook instead of hijacking a foreign slot.
+    uint64_t ret = (uint64_t)fpkg_pfs_clear_key_missing
+                 - FPKG_P2_CLEAR_LOCK_RETURN_DELTA;
+    if(ret != (uint64_t)sceSblServiceMailbox_lr_sceSblPfsClearKey_1
+            - FPKG_P2_CLEAR_MAILBOX_LR_DELTA)
+        return 0;
+    return ret;
 }
 
 static struct kstuff_fpkg_scope* fpkg_p2_scope_slot(uint64_t td)
@@ -2154,19 +2177,26 @@ int fpkg_p2_hijack_lock_return(const uint64_t* regs, uint64_t td)
 {
     if(!__atomic_load_n(&shared_area.gp_probe.armed, __ATOMIC_ACQUIRE))
         return 0;
-    uint64_t target = fpkg_p2_lock_return();
-    if(!target
-    || (fpkg_scope_for_thread(td) & FPKG_SCOPE_KIND_MASK)
-                                      != KSTUFF_FPKG_SCOPE_FPKG_MOUNT
-    || !current_fpkg_plaintext_session_pending())
+    uint64_t kind = fpkg_scope_for_thread(td) & FPKG_SCOPE_KIND_MASK;
+    uint64_t targets[2] = { 0, 0 };
+    if(kind == KSTUFF_FPKG_SCOPE_FPKG_MOUNT
+    && current_fpkg_plaintext_session_pending())
+        targets[0] = fpkg_p2_lock_return();
+    // A failed FPKG nmount rolls back through ClearKey inside the mount syscall, so both FPKG scopes take that target.
+    if(kind == KSTUFF_FPKG_SCOPE_FPKG_MOUNT
+    || kind == KSTUFF_FPKG_SCOPE_FPKG_UNMOUNT)
+        targets[1] = fpkg_p2_clear_lock_return();
+    if(!targets[0] && !targets[1])
         return 0;
     struct kstuff_fpkg_scope* scope = fpkg_p2_scope_slot(td);
     if(!scope)
         return 0;
-    // Every frame up to verifyImage pushes rbp (14.22 sx_xlock 0x80e78f30 included), so its return slot is on the rbp chain.
+    // Every frame up to verifyImage/ClearKey pushes rbp (14.22 sx_xlock 0x80e78f30 included), so the return slot is on the rbp chain.
     int which;
-    uint64_t slot = fpkg_p2_find_return_slot(regs, &target, 1, &which);
-    return slot && fpkg_p2_plant_tag(scope, slot, KSTUFF_FPKG_P2_TAG);
+    uint64_t slot = fpkg_p2_find_return_slot(regs, targets, 2, &which);
+    return slot && fpkg_p2_plant_tag(scope, slot,
+                                     which ? KSTUFF_FPKG_P2_CLEAR_TAG
+                                           : KSTUFF_FPKG_P2_TAG);
 }
 
 /*
@@ -2358,11 +2388,50 @@ static uint64_t fpkg_p2_emulate_key_index(uint64_t* regs, int cmac)
     return 0;
 }
 
+/*
+ * State at sceSblPfsClearKey's sx_xlock return (14.22 0x80490088): the thread
+ * owns SblPfs:sx, r14 = a1 = pfs+0x474 (XTS handle), r15 = a2 = pfs+0x478
+ * (CMAC handle), both zero-extended (0x80dbeb30 tail-calls ClearKey), ebx = 0,
+ * [rbp-0xb8] == -1 and rsp == rbp-0xc0.  The DR-era resume (14.22 0x804902eb)
+ * reloads r12, skips the handle free, unlocks SblPfs:sx, checks the canary and
+ * returns ebx, so nothing between the lock and the resume needs undoing.
+ */
+static uint64_t fpkg_p2_emulate_clear_key(uint64_t* regs)
+{
+    // Only the synthetic pair misses the key tree; any real pair is ClearKey's to handle.
+    if(regs[R14] != FPKG_PFS_PLAINTEXT_XTS_HANDLE
+    || regs[R15] != FPKG_PFS_PLAINTEXT_CMAC_HANDLE)
+    {
+        __atomic_fetch_add(&shared_area.p2_clear.stock, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    const struct fpkg_firmware_profile* abi = get_fpkg_profile();
+    uint64_t handle;
+    if(!abi || regs[RBP] - regs[RSP] != FPKG_P2_CLEAR_FRAME
+    || kpeek64_checked(regs[RBP] + FPKG_P2_CLEAR_HANDLE, &handle)
+    || handle != UINT64_MAX)
+        return FPKG_P2_FAIL_CLEAR_FRAME;
+    uint64_t failure = 0;
+    // FD/FC are never in the tree, so -2 would fail the unmount forever even after the count was lost (e.g. kstuff reloaded).
+    if(release_fpkg_plaintext_key_pair(NULL, NULL))
+        forget_current_fpkg_plaintext_key_pair();
+    else
+        failure = FPKG_P2_FAIL_CLEAR_UNTRACKED;
+    regs[abi->clear_result_reg] = 0;
+    regs[RIP] = (uint64_t)fpkg_pfs_clear_key_missing + abi->clear_resume_delta;
+    METRIC_INC(clear_key_emulated);
+    observe_current_syscall_emulated();
+    __atomic_fetch_add(&shared_area.p2_clear.emulated, 1, __ATOMIC_RELAXED);
+    return failure;
+}
+
 /* Maps a planted tag to its real return address, so a return is resumed correctly even if the bookkeeping is gone. */
 static uint64_t fpkg_p2_tag_return(uint64_t tag)
 {
     if(tag == KSTUFF_FPKG_P2_TAG)
         return fpkg_p2_lock_return();
+    if(tag == KSTUFF_FPKG_P2_CLEAR_TAG)
+        return fpkg_p2_clear_lock_return();
     if(tag == (KSTUFF_FPKG_P2_IDX_TAG | FPKG_P2_IDX_XTS))
         return fpkg_p2_idx_return(0);
     if(tag == (KSTUFF_FPKG_P2_IDX_TAG | FPKG_P2_IDX_CMAC))
@@ -2400,6 +2469,15 @@ int try_handle_fpkg_p2_return(uint64_t* regs)
                                                      &expected, 0, 0,
                                                      __ATOMIC_ACQ_REL,
                                                      __ATOMIC_ACQUIRE);
+    if(tag == KSTUFF_FPKG_P2_CLEAR_TAG)
+    {
+        uint64_t failure = owned ? fpkg_p2_emulate_clear_key(regs)
+                                 : FPKG_P2_FAIL_CLEAR_SCOPE;
+        if(failure)
+            __atomic_store_n(&shared_area.gp_probe.p2_last_failure, failure,
+                             __ATOMIC_RELEASE);
+        return 1;
+    }
     if(tag != KSTUFF_FPKG_P2_TAG)
     {
         uint64_t failure = FPKG_P2_IDX_FAIL_SCOPE;
@@ -2458,11 +2536,20 @@ void handle_fpkg_syscall(uint64_t* regs, int is_nmount, int is_fpkg)
         && start_syscall_with_exit_hook(regs, SYSCALL_EXIT_FPKG_P2_DISARM))
             fpkg_p2_disarm();
     }
-    // Stock cleanup_a53io_pkg_keys may put 0xfe/0xff back into the allocator, so take them again once the unmount is done.
-    else if(is_fpkg
-         && __atomic_load_n(&shared_area.gp_probe.idx_reserved,
-                            __ATOMIC_ACQUIRE))
-        (void)start_syscall_with_exit_hook(regs, SYSCALL_EXIT_FPKG_P2_RESERVE);
+    else if(is_fpkg)
+    {
+        uint64_t exit_flags = 0;
+        // Every FPKG unmount is armed, not just tracked pairs, so ClearKey's -2 on FD/FC cannot start a retry storm after a lost count.
+        if(fpkg_p2_arm())
+            exit_flags |= SYSCALL_EXIT_FPKG_P2_DISARM;
+        // Stock cleanup_a53io_pkg_keys may put 0xfe/0xff back into the allocator, so take them again once the unmount is done.
+        if(__atomic_load_n(&shared_area.gp_probe.idx_reserved,
+                           __ATOMIC_ACQUIRE))
+            exit_flags |= SYSCALL_EXIT_FPKG_P2_RESERVE;
+        if(exit_flags && start_syscall_with_exit_hook(regs, exit_flags)
+        && (exit_flags & SYSCALL_EXIT_FPKG_P2_DISARM))
+            fpkg_p2_disarm();
+    }
 #else
     (void)regs;
     (void)is_nmount;

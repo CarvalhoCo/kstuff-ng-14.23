@@ -99,6 +99,7 @@ int main(void)
 #if KSTUFF_FPKG_P2
     uint64_t p2_seen[4] = {0};
     uint64_t idx_seen[5] = {0};
+    struct kstuff_fpkg_p2_clear_stats clear_seen = {0};
 #endif
     for(uint64_t seen = 0;;)
     {
@@ -143,6 +144,16 @@ int main(void)
                 (unsigned long)probe.idx_reserved, (unsigned long)probe.idx_gp_hits,
                 (unsigned long)probe.idx_emulated, (unsigned long)probe.idx_rereserved,
                 (unsigned long)probe.idx_last_failure);
+        }
+        struct kstuff_fpkg_p2_clear_stats clear;
+        if(kstuff_shared_area_kernel
+        && !kernel_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, p2_clear),
+                           &clear, sizeof(clear))
+        && (clear.emulated != clear_seen.emulated || clear.stock != clear_seen.stock))
+        {
+            clear_seen = clear;
+            klog_printf("kstuff-ng: DIAG P2 clear emulated=%lu stock=%lu\n",
+                (unsigned long)clear.emulated, (unsigned long)clear.stock);
         }
 #endif
         sleep(1);

@@ -58,12 +58,23 @@ struct kstuff_gp_probe
 #if KSTUFF_FPKG_P2
 /* Planted over verifyImage's sx_xlock return slot; its `ret` then raises #GP. Tag differs from the 0xdeb6 lock and 0xdeb7 crypt poisons. */
 #define KSTUFF_FPKG_P2_TAG 0xdeb5c0ffee000000ull
+/* Planted over sceSblPfsClearKey's sx_xlock return slot; the low bit keeps it apart from verifyImage's tag so each resumes at its own real return. */
+#define KSTUFF_FPKG_P2_CLEAR_TAG (KSTUFF_FPKG_P2_TAG | 1)
 /* Planted in the free "kms" index-allocator sx while an FPKG nmount is in flight. */
 #define KSTUFF_IDX_LOCK_POISON 0xdeb4c0ffee000000ull
 /* get_xts_index/get_cmac_index return-slot tag; the low nibble names the getter so the real return survives lost bookkeeping. */
 #define KSTUFF_FPKG_P2_IDX_TAG 0xdeb3c0ffee000000ull
 /* Owner value while UELF itself holds "kms" to edit the bitmap; acquirers keep faulting until it is released, so it is never restored by the #GP handler. */
 #define KSTUFF_IDX_LOCK_HELD 0xdeb2c0ffee000000ull
+
+/* Outcomes of hijacked sceSblPfsClearKey lock returns, relayed to klog. */
+struct kstuff_fpkg_p2_clear_stats
+{
+    /* Synthetic FD/FC pair: forced to return 0 at the DR-era resume. */
+    uint64_t emulated;
+    /* Any other pair: stock ClearKey ran unchanged. */
+    uint64_t stock;
+};
 #endif
 #endif
 
@@ -489,7 +500,12 @@ struct shared_area_layout
 {
     uint64_t bitmask;
     uint64_t ready_mask;
+#if KSTUFF_FPKG_P2
+    /* Reuses the former pad because the P2 layout already fills the 8192-byte mapping. */
+    struct kstuff_fpkg_p2_clear_stats p2_clear;
+#else
     char pad[16];
+#endif
     uint8_t key_data[SHARED_FAKE_KEY_SLOTS][32];
     /* A53 patch readiness is shared by every per-CPU uelf image. */
     uint64_t fpkg_a53_patch_ready;
