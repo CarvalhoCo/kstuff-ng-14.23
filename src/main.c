@@ -12,7 +12,86 @@
 #if KSTUFF_KELF_NO_TF
 #include <ps5/kernel.h>
 #include "uelf/shared_area.h"
+#if KSTUFF_FSELF_P3
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <time.h>
+#endif
 extern uint64_t kstuff_shared_area_kernel;
+#endif
+
+#if KSTUFF_FSELF_P3
+/* A panic loses the klog ring and the receiver's last lines, so every P3 line also goes to a synced file, one fsync per poll. */
+static char s_p3_out[16384];
+static size_t s_p3_out_len;
+
+static uint64_t p3_now_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static void p3_relay(const char* fmt, ...)
+{
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if(n <= 0)
+        return;
+    if((size_t)n >= sizeof(line))
+        n = sizeof(line) - 1;
+    klog_printf("%s", line);
+    uint64_t ms = p3_now_ms();
+    int m = snprintf(s_p3_out + s_p3_out_len, sizeof(s_p3_out) - s_p3_out_len, "%lu.%03lu %s",
+                     (unsigned long)(ms / 1000), (unsigned long)(ms % 1000), line);
+    if(m > 0 && s_p3_out_len + (size_t)m < sizeof(s_p3_out))
+        s_p3_out_len += (size_t)m;
+}
+
+static void p3_flush(void)
+{
+    static int fd = -1;
+    if(!s_p3_out_len)
+        return;
+    if(fd < 0)
+        fd = open("/data/kstuff_p3.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if(fd >= 0)
+    {
+        write(fd, s_p3_out, s_p3_out_len);
+        fsync(fd);
+    }
+    s_p3_out_len = 0;
+}
+
+/* Prints trace events written since `*seen`; returns whether any were new. */
+static int p3_drain_trace(const struct kstuff_fself_p3* p3, uint64_t* seen)
+{
+    static const char* const outcomes[] = { "native", "emulated", "denied", "swapped", "return" };
+    static const char* const sites[] = { "barrier", "finalize", "loadable", "verify", "segment", "block",
+                                         "multi", "x400", "x401", "x600", "x601", "x700" };
+    uint64_t end = p3->trace_seq;
+    if(end == *seen)
+        return 0;
+    if(end - *seen > SHARED_FSELF_P3_TRACE_SLOTS)
+    {
+        p3_relay("kstuff-ng: DIAG P3 trace lost %lu events\n",
+                 (unsigned long)(end - *seen - SHARED_FSELF_P3_TRACE_SLOTS));
+        *seen = end - SHARED_FSELF_P3_TRACE_SLOTS;
+    }
+    for(; *seen < end; ++*seen)
+    {
+        const struct kstuff_fself_p3_event* ev = &p3->trace[*seen % SHARED_FSELF_P3_TRACE_SLOTS];
+        p3_relay("kstuff-ng: DIAG P3 ev %lu t=%u %s %s id=%u n=%u v=0x%x\n", (unsigned long)*seen,
+                 ev->tsc, ev->site < sizeof(sites) / sizeof(sites[0]) ? sites[ev->site] : "?",
+                 ev->outcome < sizeof(outcomes) / sizeof(outcomes[0]) ? outcomes[ev->outcome] : "?",
+                 ev->id, ev->count, ev->value);
+    }
+    return 1;
+}
 #endif
 
 int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d);
@@ -155,10 +234,34 @@ int main(void)
     struct p2_scope_seen scope_seen[SHARED_FPKG_SCOPE_SLOTS] = {0};
     const uint64_t kdata_base = args->kdata_base_addr;
 #endif
+#if KSTUFF_FSELF_P3
+    uint64_t p3_lock_seen[10] = {0};
+    uint64_t p3_fself_seen[12] = {0};
+    int p3_first_fself = 1;
+    uint64_t p3_trace_seen = 0;
+    p3_relay("kstuff-ng: DIAG P3 relay start (deny=%d)\n", KSTUFF_FSELF_P3_DENY);
+    p3_flush();
+    // 100 ms idle; 10 ms for 2 s after any trace event, so an FSELF launch is logged before a panic can take the console down.
+    enum { P3_POLL_US = 100000, P3_FAST_POLL_US = 10000, P3_FAST_MS = 2000, P3_FULL_PASS_MS = 1000 };
+    uint64_t p3_last_full_ms = 0;
+    uint64_t p3_last_event_ms = 0;
+    // A silent relay cannot tell "nothing took the lock" from "the relay stopped", so it beats every 250 ms for 15 s after the first FSELF event.
+    enum { P3_HEARTBEAT_MS = 250, P3_HEARTBEAT_SPAN_MS = 15000 };
+    uint64_t p3_first_fself_ms = 0;
+    uint64_t p3_last_heartbeat_ms = 0;
+#endif
     for(uint64_t seen = 0;;)
     {
+#if KSTUFF_FSELF_P3
+        const uint64_t p3_ms = p3_now_ms();
+        const int p3_full_pass = p3_ms - p3_last_full_ms >= P3_FULL_PASS_MS;
+        if(p3_full_pass)
+            p3_last_full_ms = p3_ms;
+#else
+        const int p3_full_pass = 1;
+#endif
         struct kstuff_gp_probe probe;
-        int have_probe = kstuff_shared_area_kernel
+        int have_probe = p3_full_pass && kstuff_shared_area_kernel
                       && !kernel_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe),
                                          &probe, sizeof(probe));
         if(have_probe && probe.seq != seen)
@@ -260,10 +363,75 @@ int main(void)
                 (unsigned long)probe.cleanup_planted, (unsigned long)probe.cleanup_emulated,
                 (unsigned long)probe.cleanup_last_failure);
         }
-        if(kstuff_shared_area_kernel)
+        if(kstuff_shared_area_kernel && p3_full_pass)
             relay_p2_scopes(kdata_base, scope_seen);
 #endif
+#if KSTUFF_FSELF_P3
+        struct kstuff_fself_p3 p3;
+        const int have_p3 = kstuff_shared_area_kernel
+        && !kernel_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fself_p3),
+                           &p3, sizeof(p3)) && p3.lock;
+        if(have_p3)
+        {
+            const uint64_t lock_now[10] = { p3.acquired, p3.passthrough, p3.returns,
+                                            p3.handovers, p3.heals, p3.rearms,
+                                            p3.sleeps, p3.wakes, p3.restarts, p3.handoffs };
+            // Acquisitions churn constantly, so this line is rate-limited to the 1 s pass.
+            if(p3_full_pass && memcmp(lock_now, p3_lock_seen, sizeof(lock_now)))
+            {
+                uint64_t word = 0;
+                kernel_copyout(p3.lock + 0x18, &word, sizeof(word));
+                memcpy(p3_lock_seen, lock_now, sizeof(lock_now));
+                p3_relay("kstuff-ng: DIAG P3 lock acquired=%lu pass=%lu returns=%lu sleeps=%lu wakes=%lu restarts=%lu handoffs=%lu spins=%lu handovers=%lu handover_ret=0x%lx heals=%lu rearms=%lu word=0x%lx shadow=0x%lx\n",
+                    (unsigned long)p3.acquired, (unsigned long)p3.passthrough, (unsigned long)p3.returns,
+                    (unsigned long)p3.sleeps, (unsigned long)p3.wakes, (unsigned long)p3.restarts,
+                    (unsigned long)p3.handoffs, (unsigned long)p3.spins, (unsigned long)p3.handovers,
+                    (unsigned long)p3.handover_ret, (unsigned long)p3.heals, (unsigned long)p3.rearms,
+                    (unsigned long)word, (unsigned long)p3.shadow.word);
+            }
+            const uint64_t fself_now[12] = { p3.verify_swapped, p3.loadable_emulated, p3.segment_emulated,
+                                             p3.block_emulated, p3.multi_emulated, p3.finalized,
+                                             p3.live_ctx, p3.last_failure, p3.ctx_alias,
+                                             p3.native_loads, p3.denied, p3.copy_tries };
+            if(memcmp(fself_now, p3_fself_seen, sizeof(fself_now)))
+            {
+                memcpy(p3_fself_seen, fself_now, sizeof(fself_now));
+                if(p3_first_fself && (p3.verify_swapped | p3.loadable_emulated | p3.segment_emulated
+                                    | p3.block_emulated | p3.multi_emulated | p3.denied))
+                {
+                    p3_first_fself = 0;
+                    p3_first_fself_ms = p3_ms;
+                    p3_relay("kstuff-ng: DIAG P3 first FSELF event (lock acquired=%lu sleeps=%lu handoffs=%lu)\n",
+                        (unsigned long)p3.acquired, (unsigned long)p3.sleeps, (unsigned long)p3.handoffs);
+                }
+                p3_relay("kstuff-ng: DIAG P3 fself hdr=%lu auth=%lu seg=%lu blk=%lu mblk=%lu tries=%lu deny=%lu native=%lu alias=%lu fin=%lu live=%lu last_fail=0x%lx\n",
+                    (unsigned long)p3.verify_swapped, (unsigned long)p3.loadable_emulated,
+                    (unsigned long)p3.segment_emulated, (unsigned long)p3.block_emulated,
+                    (unsigned long)p3.multi_emulated, (unsigned long)p3.copy_tries,
+                    (unsigned long)p3.denied, (unsigned long)p3.native_loads,
+                    (unsigned long)p3.ctx_alias, (unsigned long)p3.finalized,
+                    (unsigned long)p3.live_ctx, (unsigned long)p3.last_failure);
+            }
+        }
+        if(have_p3 && p3_drain_trace(&p3, &p3_trace_seen))
+            p3_last_event_ms = p3_ms;
+        if(have_p3 && p3_first_fself_ms && p3_ms - p3_first_fself_ms < P3_HEARTBEAT_SPAN_MS
+        && p3_ms - p3_last_heartbeat_ms >= P3_HEARTBEAT_MS)
+        {
+            p3_last_heartbeat_ms = p3_ms;
+            p3_relay("kstuff-ng: DIAG P3 hb acquired=%lu pass=%lu returns=%lu sleeps=%lu trace=%lu native=%lu mblk=%lu blk=%lu deny=%lu live=%lu\n",
+                (unsigned long)p3.acquired, (unsigned long)p3.passthrough, (unsigned long)p3.returns,
+                (unsigned long)p3.sleeps, (unsigned long)p3.trace_seq, (unsigned long)p3.native_loads,
+                (unsigned long)p3.multi_emulated, (unsigned long)p3.block_emulated,
+                (unsigned long)p3.denied, (unsigned long)p3.live_ctx);
+        }
+        p3_flush();
+        // getppid is hooked, so this enters UELF, which re-poisons "auth sm sx" after a handover.
+        (void)getppid();
+        usleep(p3_ms - p3_last_event_ms < P3_FAST_MS ? P3_FAST_POLL_US : P3_POLL_US);
+#else
         sleep(1);
+#endif
     }
 #else
     for(;;)

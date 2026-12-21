@@ -8,6 +8,12 @@
 #ifndef KSTUFF_FPKG_P2
 #define KSTUFF_FPKG_P2 0
 #endif
+#ifndef KSTUFF_FSELF_P3_DENY
+#define KSTUFF_FSELF_P3_DENY 0
+#endif
+#ifndef KSTUFF_FSELF_P3
+#define KSTUFF_FSELF_P3 0
+#endif
 #if KSTUFF_FPKG_P2 && !KSTUFF_KELF_NO_TF
 #error "KSTUFF_FPKG_P2 requires KSTUFF_KELF_NO_TF"
 #endif
@@ -99,6 +105,101 @@ struct kstuff_fpkg_p2_clear_stats
     uint64_t stock;
 };
 #endif
+
+#if KSTUFF_FSELF_P3
+/* "auth sm sx" owner word while free and hooked: every authmgr acquirer's owner-state read faults into UELF. */
+#define KSTUFF_FSELF_P3_FREE 0xdeb0c0ffee000000ull
+/* Owner word while UELF holds "auth sm sx" for one authmgr call; contenders are parked on the shadow sx. */
+#define KSTUFF_FSELF_P3_HELD 0xdeafc0ffee000000ull
+/* Planted as a parked contender's sx_xlock owner value ([rbp-0x50] and r15): taking the shadow sx then faults at td_locks++, and writes this owner. */
+#define KSTUFF_FSELF_P3_WOKEN 0xdeaec0ffee000000ull
+
+enum { SHARED_FSELF_P3_CTX_SLOTS = 64 };
+
+enum { SHARED_FSELF_P3_TRACE_SLOTS = 128, SHARED_FSELF_P3_HDR_BACKUP = 0x6a0 };
+
+/* One authmgr call on an FSELF-relevant path, written by UELF and drained to klog by kstuff's relay. */
+struct kstuff_fself_p3_event
+{
+    /* rdtsc >> 16. */
+    uint32_t tsc;
+    uint8_t site;
+    uint8_t outcome;
+    uint16_t count;
+    uint32_t id;
+    uint32_t value;
+};
+
+/* A SAMU context created by a swapped FSELF verifyHeader; id is the SAMU context id stored at ctx+0x1c. */
+struct kstuff_fself_p3_ctx
+{
+    uint64_t ctx;
+    uint64_t id;
+};
+
+/* struct sx as sx_xlock/sx_xunlock use it: lock_object (name, flags, recursion count, witness), then the owner word. */
+struct kstuff_fself_p3_sx
+{
+    uint64_t name;
+    uint32_t flags;
+    uint32_t recurse;
+    uint64_t witness;
+    uint64_t word;
+};
+
+/* No-TF FSELF hooks on "auth sm sx"; addresses are published by kstuff, counters relayed to klog. */
+struct kstuff_fself_p3
+{
+    uint64_t mailbox_handle;
+    uint64_t guard;
+    /* Kernel VA of `shadow`: contenders of a HELD "auth sm sx" sleep on its sleepqueue. */
+    uint64_t shadow_va;
+    /* Owner value whose td_state (+0x400) is fake_state, i.e. never TDS_RUNNING, so sx_xlock sleeps instead of spinning. */
+    uint64_t fake_owner;
+    /* Published last; nonzero enables the hook. */
+    uint64_t lock;
+    /* DMEM offset of lock+0x18, cached on first use. */
+    uint64_t word_pa;
+    /* Thread UELF holds the lock for, 0 when FREE. */
+    uint64_t holder;
+    uint64_t acquired;
+    uint64_t spins;
+    uint64_t handovers;
+    uint64_t handover_ret;
+    uint64_t passthrough;
+    uint64_t returns;
+    uint64_t verify_swapped;
+    uint64_t loadable_emulated;
+    uint64_t segment_emulated;
+    uint64_t block_emulated;
+    uint64_t multi_emulated;
+    uint64_t finalized;
+    uint64_t live_ctx;
+    uint64_t last_failure;
+    uint64_t heals;
+    uint64_t rearms;
+    /* Contenders moved onto the shadow sx, parked contenders that took it (woken), and of those the ones sent back to retry their sx_xlock call. */
+    uint64_t sleeps;
+    uint64_t wakes;
+    uint64_t restarts;
+    /* Releases that woke shadow sleepers through the caller's own sx_xunlock call. */
+    uint64_t handoffs;
+    /* FSELF id matched at a different context pointer than verifyHeader's; load/decrypt requests SAMU ran; FSELF requests failed in place; copies started. */
+    uint64_t ctx_alias;
+    uint64_t native_loads;
+    uint64_t denied;
+    uint64_t copy_tries;
+    struct kstuff_fself_p3_sx shadow;
+    /* Zeroed (TDS_INACTIVE); fake_owner + 0x400 points at its 16-aligned part. */
+    uint32_t fake_state[8];
+    struct kstuff_fself_p3_ctx ctxs[SHARED_FSELF_P3_CTX_SLOTS];
+    /* FSELF header bytes under the mini-syscore swap; only one verifyHeader is in flight because UELF holds "auth sm sx" across it. */
+    uint8_t hdr_backup[SHARED_FSELF_P3_HDR_BACKUP];
+    /* Events written so far; slot = seq % SHARED_FSELF_P3_TRACE_SLOTS. */
+    uint64_t trace_seq;
+    struct kstuff_fself_p3_event trace[SHARED_FSELF_P3_TRACE_SLOTS];
+};
+#endif
 #endif
 
 enum {
@@ -110,7 +211,7 @@ enum {
     SHARED_IOCTL_COM_TRACK_CAP = 128,
 };
 
-#if KSTUFF_OBS || KSTUFF_FPKG_P2
+#if KSTUFF_OBS || KSTUFF_FPKG_P2 || KSTUFF_FSELF_P3
 enum { SHARED_AREA_SIZE = 16384 };
 #else
 enum { SHARED_AREA_SIZE = 8192 };
@@ -553,6 +654,9 @@ struct shared_area_layout
 #if KSTUFF_KELF_NO_TF
     struct kstuff_gp_probe gp_probe;
 #endif
+#if KSTUFF_FSELF_P3
+    struct kstuff_fself_p3 fself_p3;
+#endif
 #if KSTUFF_OBS
     struct kstuff_metrics metrics;
     struct kstuff_word_log word_log;
@@ -589,9 +693,14 @@ _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size
 #else
 #define KSTUFF_GP_PROBE_SIZE 0
 #endif
-#if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 14072 + KSTUFF_GP_PROBE_SIZE, "unexpected shared_area size");
+#if KSTUFF_FSELF_P3
+#define KSTUFF_FSELF_P3_SIZE sizeof(struct kstuff_fself_p3)
 #else
-_Static_assert(sizeof(struct shared_area_layout) == 7904 + KSTUFF_GP_PROBE_SIZE, "unexpected non-OBS shared_area size");
+#define KSTUFF_FSELF_P3_SIZE 0
+#endif
+#if KSTUFF_OBS
+_Static_assert(sizeof(struct shared_area_layout) == 14072 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE, "unexpected shared_area size");
+#else
+_Static_assert(sizeof(struct shared_area_layout) == 7904 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE, "unexpected non-OBS shared_area size");
 #endif
 _Static_assert(sizeof(struct shared_area_layout) <= SHARED_AREA_SIZE, "shared_area must fit in configured mapping");

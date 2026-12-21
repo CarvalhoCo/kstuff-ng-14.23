@@ -281,6 +281,10 @@ static inline int is_fself_trap_rip(uint64_t rip)
 // Any thread that read the poisoned owner faults here, so match on the value rather than a one-shot flag.
 static int try_handle_gp_probe(uint64_t* regs)
 {
+#if KSTUFF_FSELF_P3
+    if(try_handle_fself_p3_gp(regs))
+        return 1;
+#endif
     int reg = -1;
     for(int i = 0; i <= R15; i++)
         if(regs[i] == KSTUFF_GP_PROBE_POISON
@@ -396,6 +400,10 @@ void handle(uint64_t* regs)
 #if KSTUFF_FPKG_P2
     // Acquisitions by other paths consume the poison, so every UELF entry re-plants it while an FPKG syscall has it armed.
     fpkg_p2_rearm();
+#endif
+#if KSTUFF_FSELF_P3
+    // A handover or heal leaves "auth sm sx" natively free; re-plant the hook as soon as anything enters UELF.
+    fself_p3_rearm();
 #endif
     if(__builtin_expect(!initial_from_user && !initial_from_copyio, 1)
     && __builtin_expect(rip != (uint64_t)syscall_before && rip != (uint64_t)doreti_iret, 1)

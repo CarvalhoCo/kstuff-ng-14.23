@@ -2290,6 +2290,43 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
             klog_printf("kstuff-ng: DIAG GP probe not armed (word=0x%lx)\n", (unsigned long)word);
 #endif
     }
+#if KSTUFF_FSELF_P3
+    {
+        // "auth sm sx" brackets every authmgr SAMU call; same .data offset on 14.00 and 14.22, so prove name and class before UELF trusts it.
+        uint64_t lock = kdata_base + 0x20a4648;
+        uint64_t name = kread8(lock);
+        uint64_t word = kread8(lock + 0x18);
+        uint64_t p3 = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fself_p3);
+        // fake_state is zero (TDS_INACTIVE): an owner whose td_state sits there is "not running", so sx_xlock sleeps on it instead of spinning.
+        uint64_t fake_state = (p3 + __builtin_offsetof(struct kstuff_fself_p3, fake_state) + 15) & ~15ull;
+        // Mailbox handle loaded by every authmgr call site, stack-protector guard sx_xlock copies to [rbp-0x30], shadow sx, fake owner.
+        uint64_t addrs[4] = { kdata_base + 0xdec490, kdata_base + 0x2c6c310,
+                              p3 + __builtin_offsetof(struct kstuff_fself_p3, shadow), fake_state - 0x400 };
+        uint64_t handle = kread8(addrs[0]);
+        // Same name and class as the real lock (adaptive, recursion 0), and open (1) until UELF first takes the real one.
+        struct kstuff_fself_p3_sx shadow = { name, (uint32_t)kread8(lock + 8), 0, 0, 1 };
+        int lock_ok = fwver >= 0x1400
+                   && name >= kdata_base && name < kdata_base + 0x2800000
+                   && kread8(name) == 0x206d732068747561ull /* "auth sm " */
+                   && (kread8(name + 8) & 0xffffff) == 0x007873 /* "sx\0" */
+                   && (uint32_t)kread8(lock + 8) == 0x2330000
+                   && (word == 1 || (word >> 48) == 0xffff)
+                   && handle && handle < 0x100 && kread8(addrs[1]);
+        if(lock_ok
+        && copyin(addrs[2], &shadow, sizeof(shadow)) == sizeof(shadow)
+        && copyin(p3 + __builtin_offsetof(struct kstuff_fself_p3, mailbox_handle), addrs, sizeof(addrs)) == sizeof(addrs)
+        && copyin(p3 + __builtin_offsetof(struct kstuff_fself_p3, lock), &lock, 8) == 8)
+        {
+            // Every UELF entry plants the poison on a free word, and getppid is hooked.
+            (void)getppid();
+            klog_printf("kstuff-ng: DIAG FSELF P3 lock auth sm sx 0x%lx handle=%lu word=0x%lx (always armed)\n",
+                        (unsigned long)lock, (unsigned long)handle, (unsigned long)kread8(lock + 0x18));
+        }
+        else
+            klog_printf("kstuff-ng: DIAG FSELF P3 auth sm sx not found at kdata+0x20a4648 (name=0x%lx word=0x%lx handle=0x%lx); FSELF hooks off\n",
+                        (unsigned long)name, (unsigned long)word, (unsigned long)handle);
+    }
+#endif
 #endif
     notify("Welcome To Kstuff NG 1.05\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, Pharaoh2k, ArkSama and Fuuko",
            (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
