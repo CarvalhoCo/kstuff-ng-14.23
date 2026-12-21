@@ -2238,11 +2238,23 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         uint64_t word = kread8(lock + 0x18);
         uint64_t poison = KSTUFF_GP_PROBE_POISON;
         uint64_t gp_lock = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe.lock);
+        // The offset comes from the 14.00 dump; on a firmware with a different .data layout this word belongs to something else, so prove it is the adaptive "SblPfs:sx".
+        uint64_t name = kread8(lock);
+        int lock_ok = name >= kdata_base && name < kdata_base + 0x2800000
+                   && kread8(name) == 0x733a736650626c53ull /* "SblPfs:s" */
+                   && (kread8(name + 8) & 0xffff) == 0x0078 /* "x\0" */
+                   && !(kread8(lock + 8) & 0x10)
+                   && (word == 1 || (word >> 48) == 0xffff);
+        if(!lock_ok)
+        {
+            klog_printf("kstuff-ng: DIAG SblPfs:sx not found at kdata+0x2091250 (name=0x%lx word=0x%lx); P2 hooks off\n",
+                (unsigned long)name, (unsigned long)word);
+            lock = 0;
+        }
 #if KSTUFF_FPKG_P2
         // P2 plants the poison only while an FPKG nmount is in flight, so just publish the lock to UELF.
-        (void)word;
         (void)poison;
-        if(copyin(gp_lock, &lock, 8) == 8)
+        if(lock && copyin(gp_lock, &lock, 8) == 8)
             klog_printf("kstuff-ng: DIAG FPKG P2 lock SblPfs:sx 0x%lx (armed per nmount)\n", (unsigned long)lock);
         else
             klog_printf("kstuff-ng: DIAG FPKG P2 lock publish failed\n");
@@ -2272,7 +2284,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         else
             klog_printf("kstuff-ng: DIAG FPKG P2 index lock not found; get/put index hooks off\n");
 #else
-        if(word == 1 && copyin(gp_lock, &lock, 8) == 8 && copyin(lock + 0x18, &poison, 8) == 8)
+        if(lock && word == 1 && copyin(gp_lock, &lock, 8) == 8 && copyin(lock + 0x18, &poison, 8) == 8)
             klog_printf("kstuff-ng: DIAG GP probe armed on SblPfs:sx 0x%lx\n", (unsigned long)lock);
         else
             klog_printf("kstuff-ng: DIAG GP probe not armed (word=0x%lx)\n", (unsigned long)word);
