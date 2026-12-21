@@ -8,6 +8,11 @@
 #include "../include/r0gdb-bootstrap.h"
 #include "fpkg/fpkg_manager.h"
 #include "shellui_patch.h"
+#if KSTUFF_KELF_NO_TF
+#include <ps5/kernel.h>
+#include "uelf/shared_area.h"
+extern uint64_t kstuff_shared_area_kernel;
+#endif
 
 int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d);
 
@@ -89,6 +94,28 @@ int main(void)
     }
 
     /* The SDK unloads payload code when main returns. Both workers live here. */
+#if KSTUFF_KELF_NO_TF
+    // UELF can't klog, so relay the lock-owner probe record from the shared area.
+    for(uint64_t seen = 0;;)
+    {
+        struct kstuff_gp_probe probe;
+        if(kstuff_shared_area_kernel
+        && !kernel_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe),
+                           &probe, sizeof(probe))
+        && probe.seq != seen)
+        {
+            seen = probe.seq;
+            klog_printf("kstuff-ng: DIAG GP hit rip=0x%lx reg=%lu rbx=0x%lx rbp=0x%lx rsp=0x%lx td=0x%lx\n",
+                (unsigned long)probe.rip, (unsigned long)probe.reg, (unsigned long)probe.rbx,
+                (unsigned long)probe.rbp, (unsigned long)probe.rsp, (unsigned long)probe.thread);
+            klog_printf("kstuff-ng: DIAG GP ret 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx\n",
+                (unsigned long)probe.ret[0], (unsigned long)probe.ret[1], (unsigned long)probe.ret[2],
+                (unsigned long)probe.ret[3], (unsigned long)probe.ret[4], (unsigned long)probe.ret[5]);
+        }
+        sleep(1);
+    }
+#else
     for(;;)
         sleep(1);
+#endif
 }

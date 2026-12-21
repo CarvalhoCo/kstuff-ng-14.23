@@ -6,6 +6,25 @@
 #define KSTUFF_OBS 0
 #endif
 
+#if KSTUFF_KELF_NO_TF
+/* Non-canonical owner planted in a free sx lock word: the next acquirer's owner-state read faults with #GP. Tag differs from the 0xdeb7 crypt poison. */
+#define KSTUFF_GP_PROBE_POISON 0xdeb6c0ffee000000ull
+
+/* Filled by UELF on the first lock-owner fault and polled by kstuff's main thread, which klogs it. */
+struct kstuff_gp_probe
+{
+    uint64_t lock;
+    uint64_t seq;
+    uint64_t rip;
+    uint64_t reg;
+    uint64_t rbx;
+    uint64_t rbp;
+    uint64_t rsp;
+    uint64_t thread;
+    uint64_t ret[6];
+};
+#endif
+
 enum {
     SHARED_FAKE_KEY_SLOTS = 63,
     SHARED_FPKG_PLAINTEXT_LATCH_SLOTS = 8,
@@ -444,6 +463,9 @@ struct shared_area_layout
     uint64_t fpkg_plaintext_key_pairs_reserved;
     /* Kernel-only pool of shadow contexts; no UELF alias is needed. */
     uint64_t fpkg_resume_shadow_kernel;
+#if KSTUFF_KELF_NO_TF
+    struct kstuff_gp_probe gp_probe;
+#endif
 #if KSTUFF_OBS
     struct kstuff_metrics metrics;
     struct kstuff_word_log word_log;
@@ -475,9 +497,14 @@ _Static_assert(sizeof(struct kstuff_ioctl_com_entry) == 24, "unexpected ioctl co
 _Static_assert(sizeof(struct kstuff_ioctl_com_table) == 3088, "unexpected ioctl com table size");
 _Static_assert(sizeof(struct kstuff_msg_log) == 504, "unexpected message log size");
 _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size");
-#if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 14072, "unexpected shared_area size");
+#if KSTUFF_KELF_NO_TF
+#define KSTUFF_GP_PROBE_SIZE sizeof(struct kstuff_gp_probe)
 #else
-_Static_assert(sizeof(struct shared_area_layout) == 7904, "unexpected non-OBS shared_area size");
+#define KSTUFF_GP_PROBE_SIZE 0
+#endif
+#if KSTUFF_OBS
+_Static_assert(sizeof(struct shared_area_layout) == 14072 + KSTUFF_GP_PROBE_SIZE, "unexpected shared_area size");
+#else
+_Static_assert(sizeof(struct shared_area_layout) == 7904 + KSTUFF_GP_PROBE_SIZE, "unexpected non-OBS shared_area size");
 #endif
 _Static_assert(sizeof(struct shared_area_layout) <= SHARED_AREA_SIZE, "shared_area must fit in configured mapping");

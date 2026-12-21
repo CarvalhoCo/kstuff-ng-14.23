@@ -277,8 +277,54 @@ static inline int is_fself_trap_rip(uint64_t rip)
         || rip == (uint64_t)decryptMultipleSelfBlocks_epilogue;
 }
 
+#if KSTUFF_KELF_NO_TF
+// Any thread that read the poisoned owner faults here, so match on the value rather than a one-shot flag.
+static int try_handle_gp_probe(uint64_t* regs)
+{
+    int reg = -1;
+    for(int i = 0; i <= R15; i++)
+        if(regs[i] == KSTUFF_GP_PROBE_POISON)
+            reg = i;
+    if(reg < 0 || !shared_area.gp_probe.lock)
+        return 0;
+    uint64_t phys, limit;
+    if(virt2phys(shared_area.gp_probe.lock + 0x18, &phys, &limit))
+        return 0;
+    // cmpxchg so a later acquirer that already took the restored lock is never clobbered.
+    uint64_t expected = KSTUFF_GP_PROBE_POISON;
+    __atomic_compare_exchange_n((uint64_t*)(DMEM + phys), &expected, 1, 0,
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    uint64_t td;
+    if(copy_current_thread_from_pcpu_cached(&td))
+        return 0;
+    // The spin loop reads the owner's state; pointing it at ourselves keeps it valid and the next re-read sees the free word.
+    regs[reg] = td;
+    if(__atomic_load_n(&shared_area.gp_probe.seq, __ATOMIC_ACQUIRE))
+        return 1;
+    shared_area.gp_probe.rip = regs[RIP];
+    shared_area.gp_probe.reg = reg;
+    shared_area.gp_probe.rbx = regs[RBX];
+    shared_area.gp_probe.rbp = regs[RBP];
+    shared_area.gp_probe.rsp = regs[RSP];
+    shared_area.gp_probe.thread = td;
+    uint64_t frame = regs[RBP];
+    for(int i = 0; i < 6 && frame; i++)
+    {
+        if(kpeek64_checked(frame + 8, &shared_area.gp_probe.ret[i])
+        || kpeek64_checked(frame, &frame))
+            break;
+    }
+    __atomic_store_n(&shared_area.gp_probe.seq, 1, __ATOMIC_RELEASE);
+    return 1;
+}
+#endif
+
 static inline int handle_kernel_trap_fast(uint64_t* regs, uint64_t rip)
 {
+#if KSTUFF_KELF_NO_TF
+    if(try_handle_gp_probe(regs))
+        return 1;
+#endif
     if(rip == (uint64_t)sceSblServiceMailbox)
         return try_handle_mailbox_trap(regs);
     if(is_fpkg_trap_rip(rip))

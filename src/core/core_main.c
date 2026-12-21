@@ -540,6 +540,9 @@ int find_proc(const char* name)
 }
 
 #if KSTUFF_KELF_NO_TF
+// Kernel address of the UELF shared area, for main.c's probe relay.
+uint64_t kstuff_shared_area_kernel;
+
 intptr_t kernel_get_vmem_entry(int pid, unsigned long addr);
 
 // The DR-based mprotect fix is gone on 14.xx, so widen each entry's max_protection (u16 at +0x66) and let the real mprotect update the page tables.
@@ -1830,6 +1833,9 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     else
         shared_area_kernel = comparison_table + 65536;
     kmemzero((void*)shared_area_kernel, SHARED_AREA_SIZE);
+#if KSTUFF_KELF_NO_TF
+    kstuff_shared_area_kernel = shared_area_kernel;
+#endif
     const size_t shadow_size = KSTUFF_FPKG_RESUME_MAX_CONTEXTS
                             * KSTUFF_FPKG_RESUME_CONTEXT_SIZE;
     uint64_t shadow_kernel = (uint64_t)kmalloc(shadow_size);
@@ -2184,6 +2190,19 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
                                sceKernelIsTestKit() ? "Testkit" : 
                                "Retail";
 
+#if KSTUFF_KELF_NO_TF
+    {
+        // SblPfs:sx guards every PFS key call (verifyImage, SetKeys, ClearKey); same .data offset on 14.00 and 14.22.
+        uint64_t lock = kdata_base + 0x2091250;
+        uint64_t word = kread8(lock + 0x18);
+        uint64_t poison = KSTUFF_GP_PROBE_POISON;
+        uint64_t gp_lock = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe.lock);
+        if(word == 1 && copyin(gp_lock, &lock, 8) == 8 && copyin(lock + 0x18, &poison, 8) == 8)
+            klog_printf("kstuff-ng: DIAG GP probe armed on SblPfs:sx 0x%lx\n", (unsigned long)lock);
+        else
+            klog_printf("kstuff-ng: DIAG GP probe not armed (word=0x%lx)\n", (unsigned long)word);
+    }
+#endif
     notify("Welcome To Kstuff NG 1.05\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, Pharaoh2k, ArkSama and Fuuko",
            (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     return 0;
