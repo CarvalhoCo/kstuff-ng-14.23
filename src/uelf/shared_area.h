@@ -29,7 +29,7 @@ struct kstuff_gp_probe
     uint64_t thread;
     uint64_t ret[6];
 #if KSTUFF_FPKG_P2
-    /* FPKG nmounts currently in flight; the lock stays poisoned while this is nonzero. */
+    /* FPKG syscalls holding SblPfs:sx armed (one per scope, see kstuff_fpkg_scope.p2_armed); the lock is re-poisoned while nonzero. */
     uint64_t armed;
     /* DMEM offset of lock+0x18, cached at arm time so re-poisoning needs no page walk. */
     uint64_t lock_word_pa;
@@ -52,6 +52,27 @@ struct kstuff_gp_probe
     uint64_t idx_rereserved;
     /* Bitmask of the last index-hook failure (see fpkg.c), relayed to klog. */
     uint64_t idx_last_failure;
+    /* Same as armed, for "kms". */
+    uint64_t idx_armed;
+    /* Lifetime counters: scope arms/disarms that changed a lock bit, and P2 syscall exit hooks that fired. */
+    uint64_t arm_calls;
+    uint64_t disarm_calls;
+    uint64_t exit_hooks;
+    /* Poison #GPs per lock, and how many came from threads without that lock armed in their scope. */
+    uint64_t sbl_gp_hits;
+    uint64_t sbl_foreign;
+    uint64_t idx_foreign;
+    /* Poisoned or HELD words a waiter had flagged, rewritten to "free with waiters" so the next owner wakes them. */
+    uint64_t heals;
+    /* TSC of the last poison restore per lock (SblPfs, kms); re-poisoning waits briefly so the faulting spinner can take the free word. */
+    uint64_t restore_tsc[2];
+    /* cleanup_a53io_pkg_keys handshake: DMEM offset of the poisoned a53io ctx mutex word (0 when none), its ctx and the unmounting thread. */
+    uint64_t cleanup_word_pa;
+    uint64_t cleanup_ctx;
+    uint64_t cleanup_td;
+    uint64_t cleanup_planted;
+    uint64_t cleanup_emulated;
+    uint64_t cleanup_last_failure;
 #endif
 };
 
@@ -66,6 +87,8 @@ struct kstuff_gp_probe
 #define KSTUFF_FPKG_P2_IDX_TAG 0xdeb3c0ffee000000ull
 /* Owner value while UELF itself holds "kms" to edit the bitmap; acquirers keep faulting until it is released, so it is never restored by the #GP handler. */
 #define KSTUFF_IDX_LOCK_HELD 0xdeb2c0ffee000000ull
+/* Owner planted in the a53io ctx mutex at ClearKey time; cleanup_a53io_pkg_keys faults on it right after its failing index puts. */
+#define KSTUFF_CLEANUP_MTX_POISON 0xdeb1c0ffee000000ull
 
 /* Outcomes of hijacked sceSblPfsClearKey lock returns, relayed to klog. */
 struct kstuff_fpkg_p2_clear_stats
@@ -87,7 +110,7 @@ enum {
     SHARED_IOCTL_COM_TRACK_CAP = 128,
 };
 
-#if KSTUFF_OBS
+#if KSTUFF_OBS || KSTUFF_FPKG_P2
 enum { SHARED_AREA_SIZE = 16384 };
 #else
 enum { SHARED_AREA_SIZE = 8192 };
@@ -106,6 +129,8 @@ struct kstuff_fpkg_scope
 #if KSTUFF_FPKG_P2
     /* Stack slot holding a P2 tag for this thread, 0 when none is outstanding; the hooked calls are sequential per thread, so one slot covers all three. */
     uint64_t p2_slot;
+    /* Locks this thread's current FPKG syscall armed (FPKG_P2_LOCK_*), so every disarm path drops each count at most once. */
+    uint64_t p2_armed;
 #endif
 };
 
@@ -501,7 +526,7 @@ struct shared_area_layout
     uint64_t bitmask;
     uint64_t ready_mask;
 #if KSTUFF_FPKG_P2
-    /* Reuses the former pad because the P2 layout already fills the 8192-byte mapping. */
+    /* Reuses the former pad so the non-P2 layouts keep their offsets. */
     struct kstuff_fpkg_p2_clear_stats p2_clear;
 #else
     char pad[16];
@@ -560,7 +585,7 @@ _Static_assert(sizeof(struct kstuff_ioctl_com_table) == 3088, "unexpected ioctl 
 _Static_assert(sizeof(struct kstuff_msg_log) == 504, "unexpected message log size");
 _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size");
 #if KSTUFF_KELF_NO_TF
-#define KSTUFF_GP_PROBE_SIZE (sizeof(struct kstuff_gp_probe) + KSTUFF_FPKG_P2 * SHARED_FPKG_SCOPE_SLOTS * sizeof(uint64_t))
+#define KSTUFF_GP_PROBE_SIZE (sizeof(struct kstuff_gp_probe) + KSTUFF_FPKG_P2 * SHARED_FPKG_SCOPE_SLOTS * 2 * sizeof(uint64_t))
 #else
 #define KSTUFF_GP_PROBE_SIZE 0
 #endif

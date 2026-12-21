@@ -286,10 +286,13 @@ static int try_handle_gp_probe(uint64_t* regs)
         if(regs[i] == KSTUFF_GP_PROBE_POISON
 #if KSTUFF_FPKG_P2
         || regs[i] == KSTUFF_IDX_LOCK_POISON || regs[i] == KSTUFF_IDX_LOCK_HELD
+        || regs[i] == KSTUFF_CLEANUP_MTX_POISON
 #endif
         )
             reg = i;
 #if KSTUFF_FPKG_P2
+    if(reg >= 0 && regs[reg] == KSTUFF_CLEANUP_MTX_POISON)
+        return fpkg_p2_handle_cleanup_gp(regs, reg);
     if(reg >= 0 && regs[reg] != KSTUFF_GP_PROBE_POISON)
         return fpkg_p2_handle_idx_lock_gp(regs, reg);
 #endif
@@ -302,13 +305,13 @@ static int try_handle_gp_probe(uint64_t* regs)
     if(copy_current_thread_from_pcpu_cached(&td))
         return 0;
 #if KSTUFF_FPKG_P2
-    // The frame is intact until we resume, so the hijack can precede the restore.
-    fpkg_p2_hijack_lock_return(regs, td);
-#endif
+    fpkg_p2_handle_sbl_gp(regs, td, phys);
+#else
     // cmpxchg so a later acquirer that already took the restored lock is never clobbered.
     uint64_t expected = KSTUFF_GP_PROBE_POISON;
     __atomic_compare_exchange_n((uint64_t*)(DMEM + phys), &expected, 1, 0,
                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
     // The spin loop reads the owner's state; pointing it at ourselves keeps it valid and the next re-read sees the free word.
     regs[reg] = td;
     if(__atomic_load_n(&shared_area.gp_probe.seq, __ATOMIC_ACQUIRE))
@@ -391,7 +394,7 @@ void handle(uint64_t* regs)
     if(!initial_from_user)
         regs[EFLAGS] |= 0x10000; //RF
 #if KSTUFF_FPKG_P2
-    // Acquisitions by other paths consume the poison, so every UELF entry re-plants it while an FPKG nmount is in flight.
+    // Acquisitions by other paths consume the poison, so every UELF entry re-plants it while an FPKG syscall has it armed.
     fpkg_p2_rearm();
 #endif
     if(__builtin_expect(!initial_from_user && !initial_from_copyio, 1)

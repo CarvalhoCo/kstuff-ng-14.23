@@ -1,5 +1,6 @@
 
 #include <stdint.h>
+#include <string.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <ps5/payload.h>
@@ -15,6 +16,54 @@ extern uint64_t kstuff_shared_area_kernel;
 #endif
 
 int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d);
+
+#if KSTUFF_FPKG_P2
+/* 14.22 sleepq_add stores td_wchan at +0xf8 and td_wmesg at +0x100; sx/mtx spin loops read td_state at +0x400 (4 = running). [INFERENCE] same on 14.00. */
+enum { TD_WCHAN = 0xf8, TD_WMESG = 0x100, TD_STATE = 0x400 };
+
+struct p2_scope_seen
+{
+    uint64_t td, state, armed, wchan;
+};
+
+/* Names where each FPKG-scoped thread is blocked, so a wedged mount/unmount shows its wait channel instead of just armed=1. */
+static void relay_p2_scopes(uint64_t kdata_base, struct p2_scope_seen* seen)
+{
+    struct kstuff_fpkg_scope scopes[SHARED_FPKG_SCOPE_SLOTS];
+    if(kernel_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fpkg_scopes),
+                      scopes, sizeof(scopes)))
+        return;
+    for(int i = 0; i < SHARED_FPKG_SCOPE_SLOTS; i++)
+    {
+        uint64_t td = scopes[i].td, wchan = 0, wmesg = 0;
+        uint32_t td_state = 0;
+        char name[16] = "-";
+        // Thread structs come from a type-stable zone, so a stale td still reads as a thread.
+        if(td && (kernel_copyout(td + TD_STATE, &td_state, sizeof(td_state))
+               || kernel_copyout(td + TD_WCHAN, &wchan, sizeof(wchan))
+               || kernel_copyout(td + TD_WMESG, &wmesg, sizeof(wmesg))))
+            continue;
+        if(td == seen[i].td && scopes[i].state == seen[i].state
+        && scopes[i].p2_armed == seen[i].armed && wchan == seen[i].wchan)
+            continue;
+        seen[i] = (struct p2_scope_seen){ td, scopes[i].state, scopes[i].p2_armed, wchan };
+        char raw[sizeof(name)] = {0};
+        if(wmesg >= kdata_base && wmesg < kdata_base + 0x2800000
+        && !kernel_copyout(wmesg, raw, sizeof(raw) - 1))
+            memcpy(name, raw, sizeof(name));
+        klog_printf("kstuff-ng: DIAG P2 scope[%d] td=0x%lx state=0x%lx p2=0x%lx tdstate=%u wchan=0x%lx wmesg=%s\n",
+            i, (unsigned long)td, (unsigned long)scopes[i].state, (unsigned long)scopes[i].p2_armed,
+            td_state, (unsigned long)wchan, name);
+    }
+}
+
+static int is_p2_poisoned_word(uint64_t word)
+{
+    uint64_t owner = word & ~0xfull;
+    return owner == KSTUFF_GP_PROBE_POISON || owner == KSTUFF_IDX_LOCK_POISON
+        || owner == KSTUFF_IDX_LOCK_HELD;
+}
+#endif
 
 int patch_app_db(void);
 
@@ -100,6 +149,11 @@ int main(void)
     uint64_t p2_seen[4] = {0};
     uint64_t idx_seen[5] = {0};
     struct kstuff_fpkg_p2_clear_stats clear_seen = {0};
+    uint64_t life_seen[5] = {0};
+    uint64_t lock_seen[7] = {0};
+    uint64_t cleanup_seen[3] = {0};
+    struct p2_scope_seen scope_seen[SHARED_FPKG_SCOPE_SLOTS] = {0};
+    const uint64_t kdata_base = args->kdata_base_addr;
 #endif
     for(uint64_t seen = 0;;)
     {
@@ -155,6 +209,59 @@ int main(void)
             klog_printf("kstuff-ng: DIAG P2 clear emulated=%lu stock=%lu\n",
                 (unsigned long)clear.emulated, (unsigned long)clear.stock);
         }
+        if(have_probe
+        && (probe.arm_calls != life_seen[0] || probe.disarm_calls != life_seen[1]
+         || probe.exit_hooks != life_seen[2] || probe.armed != life_seen[3]
+         || probe.idx_armed != life_seen[4]))
+        {
+            life_seen[0] = probe.arm_calls;
+            life_seen[1] = probe.disarm_calls;
+            life_seen[2] = probe.exit_hooks;
+            life_seen[3] = probe.armed;
+            life_seen[4] = probe.idx_armed;
+            klog_printf("kstuff-ng: DIAG P2 life arm=%lu disarm=%lu exit=%lu sbl_armed=%lu kms_armed=%lu\n",
+                (unsigned long)probe.arm_calls, (unsigned long)probe.disarm_calls,
+                (unsigned long)probe.exit_hooks, (unsigned long)probe.armed,
+                (unsigned long)probe.idx_armed);
+        }
+        uint64_t words[2] = {0, 0};
+        if(have_probe && probe.lock)
+            kernel_copyout(probe.lock + 0x18, &words[0], sizeof(words[0]));
+        if(have_probe && probe.idx_lock)
+            kernel_copyout(probe.idx_lock + 0x18, &words[1], sizeof(words[1]));
+        // Owner words churn constantly, so only a poison or HELD tag (the wedge signature when it carries waiter bits) triggers a line.
+        int words_flagged = (is_p2_poisoned_word(words[0]) && words[0] != lock_seen[5])
+                         || (is_p2_poisoned_word(words[1]) && words[1] != lock_seen[6]);
+        if(have_probe
+        && (probe.sbl_gp_hits != lock_seen[0] || probe.sbl_foreign != lock_seen[1]
+         || probe.idx_gp_hits != lock_seen[2] || probe.idx_foreign != lock_seen[3]
+         || probe.heals != lock_seen[4] || words_flagged))
+        {
+            lock_seen[0] = probe.sbl_gp_hits;
+            lock_seen[1] = probe.sbl_foreign;
+            lock_seen[2] = probe.idx_gp_hits;
+            lock_seen[3] = probe.idx_foreign;
+            lock_seen[4] = probe.heals;
+            lock_seen[5] = words[0];
+            lock_seen[6] = words[1];
+            klog_printf("kstuff-ng: DIAG P2 locks sbl_gp=%lu sbl_foreign=%lu kms_gp=%lu kms_foreign=%lu heals=%lu sbl_word=0x%lx kms_word=0x%lx\n",
+                (unsigned long)probe.sbl_gp_hits, (unsigned long)probe.sbl_foreign,
+                (unsigned long)probe.idx_gp_hits, (unsigned long)probe.idx_foreign,
+                (unsigned long)probe.heals, (unsigned long)words[0], (unsigned long)words[1]);
+        }
+        if(have_probe
+        && (probe.cleanup_planted != cleanup_seen[0] || probe.cleanup_emulated != cleanup_seen[1]
+         || probe.cleanup_last_failure != cleanup_seen[2]))
+        {
+            cleanup_seen[0] = probe.cleanup_planted;
+            cleanup_seen[1] = probe.cleanup_emulated;
+            cleanup_seen[2] = probe.cleanup_last_failure;
+            klog_printf("kstuff-ng: DIAG P2 cleanup planted=%lu emulated=%lu last_fail=0x%lx\n",
+                (unsigned long)probe.cleanup_planted, (unsigned long)probe.cleanup_emulated,
+                (unsigned long)probe.cleanup_last_failure);
+        }
+        if(kstuff_shared_area_kernel)
+            relay_p2_scopes(kdata_base, scope_seen);
 #endif
         sleep(1);
     }
