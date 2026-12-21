@@ -288,7 +288,7 @@ static int try_handle_gp_probe(uint64_t* regs)
     if(reg < 0 || !shared_area.gp_probe.lock)
         return 0;
     uint64_t phys, limit;
-    if(virt2phys(shared_area.gp_probe.lock + 0x18, &phys, &limit))
+    if(!virt2phys(shared_area.gp_probe.lock + 0x18, &phys, &limit))
         return 0;
     // cmpxchg so a later acquirer that already took the restored lock is never clobbered.
     uint64_t expected = KSTUFF_GP_PROBE_POISON;
