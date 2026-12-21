@@ -96,13 +96,16 @@ int main(void)
     /* The SDK unloads payload code when main returns. Both workers live here. */
 #if KSTUFF_KELF_NO_TF
     // UELF can't klog, so relay the lock-owner probe record from the shared area.
+#if KSTUFF_FPKG_P2
+    uint64_t p2_seen[4] = {0};
+#endif
     for(uint64_t seen = 0;;)
     {
         struct kstuff_gp_probe probe;
-        if(kstuff_shared_area_kernel
-        && !kernel_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe),
-                           &probe, sizeof(probe))
-        && probe.seq != seen)
+        int have_probe = kstuff_shared_area_kernel
+                      && !kernel_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe),
+                                         &probe, sizeof(probe));
+        if(have_probe && probe.seq != seen)
         {
             seen = probe.seq;
             klog_printf("kstuff-ng: DIAG GP hit rip=0x%lx reg=%lu rbx=0x%lx rbp=0x%lx rsp=0x%lx td=0x%lx\n",
@@ -112,6 +115,20 @@ int main(void)
                 (unsigned long)probe.ret[0], (unsigned long)probe.ret[1], (unsigned long)probe.ret[2],
                 (unsigned long)probe.ret[3], (unsigned long)probe.ret[4], (unsigned long)probe.ret[5]);
         }
+#if KSTUFF_FPKG_P2
+        if(have_probe
+        && (probe.p2_hijacks != p2_seen[0] || probe.p2_emulated != p2_seen[1]
+         || probe.p2_last_failure != p2_seen[2] || probe.armed != p2_seen[3]))
+        {
+            p2_seen[0] = probe.p2_hijacks;
+            p2_seen[1] = probe.p2_emulated;
+            p2_seen[2] = probe.p2_last_failure;
+            p2_seen[3] = probe.armed;
+            klog_printf("kstuff-ng: DIAG P2 armed=%lu hijacks=%lu pending=%lu emulated=%lu last_fail=0x%lx\n",
+                (unsigned long)probe.armed, (unsigned long)probe.p2_hijacks, (unsigned long)probe.p2_pending,
+                (unsigned long)probe.p2_emulated, (unsigned long)probe.p2_last_failure);
+        }
+#endif
         sleep(1);
     }
 #else

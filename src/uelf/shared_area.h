@@ -5,6 +5,12 @@
 #ifndef KSTUFF_OBS
 #define KSTUFF_OBS 0
 #endif
+#ifndef KSTUFF_FPKG_P2
+#define KSTUFF_FPKG_P2 0
+#endif
+#if KSTUFF_FPKG_P2 && !KSTUFF_KELF_NO_TF
+#error "KSTUFF_FPKG_P2 requires KSTUFF_KELF_NO_TF"
+#endif
 
 #if KSTUFF_KELF_NO_TF
 /* Non-canonical owner planted in a free sx lock word: the next acquirer's owner-state read faults with #GP. Tag differs from the 0xdeb7 crypt poison. */
@@ -22,7 +28,24 @@ struct kstuff_gp_probe
     uint64_t rsp;
     uint64_t thread;
     uint64_t ret[6];
+#if KSTUFF_FPKG_P2
+    /* FPKG nmounts currently in flight; the lock stays poisoned while this is nonzero. */
+    uint64_t armed;
+    /* DMEM offset of lock+0x18, cached at arm time so re-poisoning needs no page walk. */
+    uint64_t lock_word_pa;
+    /* Hijacked return slots not yet consumed by their #GP. */
+    uint64_t p2_pending;
+    uint64_t p2_hijacks;
+    uint64_t p2_emulated;
+    /* Bitmask of the last failed P2 emulation (see fpkg.c), relayed to klog. */
+    uint64_t p2_last_failure;
+#endif
 };
+
+#if KSTUFF_FPKG_P2
+/* Planted over verifyImage's sx_xlock return slot; its `ret` then raises #GP. Tag differs from the 0xdeb6 lock and 0xdeb7 crypt poisons. */
+#define KSTUFF_FPKG_P2_TAG 0xdeb5c0ffee000000ull
+#endif
 #endif
 
 enum {
@@ -50,6 +73,10 @@ struct kstuff_fpkg_scope
 {
     uint64_t td;
     uint64_t state;
+#if KSTUFF_FPKG_P2
+    /* Stack slot holding KSTUFF_FPKG_P2_TAG for this thread, 0 when none is outstanding. */
+    uint64_t p2_slot;
+#endif
 };
 
 /*
@@ -498,7 +525,7 @@ _Static_assert(sizeof(struct kstuff_ioctl_com_table) == 3088, "unexpected ioctl 
 _Static_assert(sizeof(struct kstuff_msg_log) == 504, "unexpected message log size");
 _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size");
 #if KSTUFF_KELF_NO_TF
-#define KSTUFF_GP_PROBE_SIZE sizeof(struct kstuff_gp_probe)
+#define KSTUFF_GP_PROBE_SIZE (sizeof(struct kstuff_gp_probe) + KSTUFF_FPKG_P2 * SHARED_FPKG_SCOPE_SLOTS * sizeof(uint64_t))
 #else
 #define KSTUFF_GP_PROBE_SIZE 0
 #endif

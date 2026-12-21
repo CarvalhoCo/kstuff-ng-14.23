@@ -17,7 +17,14 @@ KSTUFF_RIK_PROBE ?= 0
 # 14.xx: build the KELF trap path without ring-0 single-step (the hypervisor never returns a kernel #DB)
 KSTUFF_KELF_NO_TF ?= 0
 KSTUFF_DIAG_SKIP_SHELLCORE ?= 0
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
+# 14.xx no-TF only: FPKG verifyImage via SblPfs:sx owner poisoning (P1) plus return-address hijack (P2)
+KSTUFF_FPKG_P2 ?= 0
+ifneq ($(KSTUFF_FPKG_P2),0)
+ifeq ($(KSTUFF_KELF_NO_TF),0)
+$(error KSTUFF_FPKG_P2 requires KSTUFF_KELF_NO_TF=1)
+endif
+endif
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
 ifneq ($(KSTUFF_KELF_NO_TF),0)
 KELF_ASFLAGS := -DKELF_NO_TF
 endif
@@ -232,7 +239,7 @@ src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
 	  $(UELF_OPT) $(UELF_ARCH) -g -Iinclude -iquote $(MODULE) -isystem $(BSD_HDRS) -isystem $(ISA_L)/include \
 	  -nostdinc -nostdlib -mgeneral-regs-only -fno-stack-protector -fPIE -fPIC \
 	  -shared -fvisibility=hidden -ffreestanding src/uelf/crt.o \
-	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) $(wildcard src/uelf/*.c) \
+	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) $(wildcard src/uelf/*.c) \
 	  $(BEARSSL_LIB) $(ISAL_LIB) \
 	  -o $@ -Wl,-z,max-page-size=4096
 

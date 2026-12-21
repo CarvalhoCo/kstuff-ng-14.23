@@ -2023,10 +2023,15 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     // Every other hook arms kernel debug-register breakpoints, whose #DB never comes back on 14.xx; only the getppid kekcall gate is safe.
     static const int syscalls_to_hook_for_ps4[] = { SYS_getppid };
     static const int syscalls_to_hook_for_ps5[] = { SYS_getppid };
+#if KSTUFF_FPKG_P2
+    // FPKG nmount arms the SblPfs:sx poison and its exit frame disarms it; neither touches a debug register.
+    static const int extra_syscalls_to_hook_for_shellcore[] = { SYS_getppid, SYS_nmount, SYS_unmount };
+#else
     static const int extra_syscalls_to_hook_for_shellcore[] = { SYS_getppid };
+#endif
     static const int num_syscalls_to_hook_for_ps4 = 1;
     static const int num_syscalls_to_hook_for_ps5 = 1;
-    static const int num_extra_syscalls_to_hook_for_shellcore = 1;
+    static const int num_extra_syscalls_to_hook_for_shellcore = sizeof(extra_syscalls_to_hook_for_shellcore) / sizeof(extra_syscalls_to_hook_for_shellcore[0]);
 #else
     static const int syscalls_to_hook_for_ps4[] = {
         SYS_execve,
@@ -2197,10 +2202,20 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         uint64_t word = kread8(lock + 0x18);
         uint64_t poison = KSTUFF_GP_PROBE_POISON;
         uint64_t gp_lock = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe.lock);
+#if KSTUFF_FPKG_P2
+        // P2 plants the poison only while an FPKG nmount is in flight, so just publish the lock to UELF.
+        (void)word;
+        (void)poison;
+        if(copyin(gp_lock, &lock, 8) == 8)
+            klog_printf("kstuff-ng: DIAG FPKG P2 lock SblPfs:sx 0x%lx (armed per nmount)\n", (unsigned long)lock);
+        else
+            klog_printf("kstuff-ng: DIAG FPKG P2 lock publish failed\n");
+#else
         if(word == 1 && copyin(gp_lock, &lock, 8) == 8 && copyin(lock + 0x18, &poison, 8) == 8)
             klog_printf("kstuff-ng: DIAG GP probe armed on SblPfs:sx 0x%lx\n", (unsigned long)lock);
         else
             klog_printf("kstuff-ng: DIAG GP probe not armed (word=0x%lx)\n", (unsigned long)word);
+#endif
     }
 #endif
     notify("Welcome To Kstuff NG 1.05\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, Pharaoh2k, ArkSama and Fuuko",

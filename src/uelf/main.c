@@ -290,13 +290,17 @@ static int try_handle_gp_probe(uint64_t* regs)
     uint64_t phys, limit;
     if(!virt2phys(shared_area.gp_probe.lock + 0x18, &phys, &limit))
         return 0;
+    uint64_t td;
+    if(copy_current_thread_from_pcpu_cached(&td))
+        return 0;
+#if KSTUFF_FPKG_P2
+    // The frame is intact until we resume, so the hijack can precede the restore.
+    fpkg_p2_hijack_lock_return(regs, td);
+#endif
     // cmpxchg so a later acquirer that already took the restored lock is never clobbered.
     uint64_t expected = KSTUFF_GP_PROBE_POISON;
     __atomic_compare_exchange_n((uint64_t*)(DMEM + phys), &expected, 1, 0,
                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    uint64_t td;
-    if(copy_current_thread_from_pcpu_cached(&td))
-        return 0;
     // The spin loop reads the owner's state; pointing it at ourselves keeps it valid and the next re-read sees the free word.
     regs[reg] = td;
     if(__atomic_load_n(&shared_area.gp_probe.seq, __ATOMIC_ACQUIRE))
@@ -321,6 +325,10 @@ static int try_handle_gp_probe(uint64_t* regs)
 
 static inline int handle_kernel_trap_fast(uint64_t* regs, uint64_t rip)
 {
+#if KSTUFF_FPKG_P2
+    if(try_handle_fpkg_p2_return(regs))
+        return 1;
+#endif
 #if KSTUFF_KELF_NO_TF
     if(try_handle_gp_probe(regs))
         return 1;
@@ -374,6 +382,10 @@ void handle(uint64_t* regs)
         METRIC_INC(handle_from_userspace_entries);
     if(!initial_from_user)
         regs[EFLAGS] |= 0x10000; //RF
+#if KSTUFF_FPKG_P2
+    // Acquisitions by other paths consume the poison, so every UELF entry re-plants it while an FPKG nmount is in flight.
+    fpkg_p2_rearm();
+#endif
     if(__builtin_expect(!initial_from_user && !initial_from_copyio, 1)
     && __builtin_expect(rip != (uint64_t)syscall_before && rip != (uint64_t)doreti_iret, 1)
     && __builtin_expect(intno != 3, 1))

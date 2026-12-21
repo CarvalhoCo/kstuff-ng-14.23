@@ -1849,6 +1849,290 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
     return 1;
 }
 
+#if KSTUFF_FPKG_P2
+enum {
+    /* 14.22 verifyImage: `call sx_xlock` returns to 0x8048ec8e, the mailbox call to 0x8048ee44; the low region is identical on 14.00. */
+    FPKG_P2_LOCK_RETURN_DELTA = 0x1b6,
+    FPKG_P2_MAX_FRAMES = 8,
+    FPKG_P2_MAX_STACK_SPAN = 0x8000,
+    FPKG_SUPERBLOCK_CAPACITY = 0x3000,
+    /* verifyImage rbp-relative slots: response/request block, packed key pair read at no_key_success, 7th argument (superblock buffer). */
+    FPKG_P2_RESPONSE = -0x130,
+    FPKG_P2_PACKED_KEYS = -0x150,
+    FPKG_P2_SBLOCK_ARG = 0x10,
+};
+
+enum {
+    FPKG_P2_FAIL_NOT_PENDING = 1 << 0,
+    FPKG_P2_FAIL_FIH_BUFFER = 1 << 1,
+    FPKG_P2_FAIL_SBLOCK_BUFFER = 1 << 2,
+    FPKG_P2_FAIL_OUTPUT_BUFFER = 1 << 3,
+    FPKG_P2_FAIL_FIH_SIZE = 1 << 4,
+    FPKG_P2_FAIL_SBLOCK_SIZE = 1 << 5,
+    FPKG_P2_FAIL_OVERLAP = 1 << 6,
+    FPKG_P2_FAIL_LATCH = 1 << 7,
+    FPKG_P2_FAIL_STAGING = 1 << 8,
+    FPKG_P2_FAIL_PAIR = 1 << 9,
+    FPKG_P2_FAIL_COPY = 1 << 10,
+    FPKG_P2_FAIL_SCOPE = 1 << 11,
+};
+
+static uint64_t fpkg_p2_lock_return(void)
+{
+    const struct fpkg_firmware_profile* profile = get_fpkg_profile();
+    // The delta and the no_key_success stack contract were checked on the 14.00/14.22 layout only.
+    if(FWVER < 0x1400 || !profile
+    || profile->verify_success_abi != FPKG_VERIFY_SUCCESS_PACKED_STACK_150)
+        return 0;
+    return (uint64_t)sceSblServiceMailbox_lr_verifyImage
+         - FPKG_P2_LOCK_RETURN_DELTA;
+}
+
+static struct kstuff_fpkg_scope* fpkg_p2_scope_slot(uint64_t td)
+{
+    for(size_t i = 0; i < SHARED_FPKG_SCOPE_SLOTS; i++)
+        if(__atomic_load_n(&shared_area.fpkg_scopes[i].td,
+                           __ATOMIC_ACQUIRE) == td)
+            return &shared_area.fpkg_scopes[i];
+    return NULL;
+}
+
+static int is_kernel_pointer(uint64_t value)
+{
+    return (value >> 48) == 0xffff;
+}
+
+void fpkg_p2_rearm(void)
+{
+    if(!__atomic_load_n(&shared_area.gp_probe.armed, __ATOMIC_ACQUIRE))
+        return;
+    uint64_t pa = __atomic_load_n(&shared_area.gp_probe.lock_word_pa,
+                                  __ATOMIC_ACQUIRE);
+    // 1 means free; a held lock (owner pointer) is never overwritten.
+    uint64_t expected = 1;
+    if(pa)
+        __atomic_compare_exchange_n((uint64_t*)(DMEM + pa), &expected,
+                                    KSTUFF_GP_PROBE_POISON, 0,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+static int fpkg_p2_arm(void)
+{
+    uint64_t lock = __atomic_load_n(&shared_area.gp_probe.lock,
+                                    __ATOMIC_ACQUIRE);
+    if(!lock || !fpkg_p2_lock_return())
+        return 0;
+    if(!__atomic_load_n(&shared_area.gp_probe.lock_word_pa, __ATOMIC_ACQUIRE))
+    {
+        uint64_t phys, limit;
+        if(!virt2phys(lock + 0x18, &phys, &limit) || limit - phys < 8)
+            return 0;
+        __atomic_store_n(&shared_area.gp_probe.lock_word_pa, phys,
+                         __ATOMIC_RELEASE);
+    }
+    __atomic_fetch_add(&shared_area.gp_probe.armed, 1, __ATOMIC_ACQ_REL);
+    fpkg_p2_rearm();
+    return 1;
+}
+
+void fpkg_p2_disarm(void)
+{
+    if(__atomic_sub_fetch(&shared_area.gp_probe.armed, 1, __ATOMIC_ACQ_REL))
+        return;
+    uint64_t pa = __atomic_load_n(&shared_area.gp_probe.lock_word_pa,
+                                  __ATOMIC_ACQUIRE);
+    uint64_t expected = KSTUFF_GP_PROBE_POISON;
+    if(pa)
+        __atomic_compare_exchange_n((uint64_t*)(DMEM + pa), &expected, 1, 0,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+int fpkg_p2_hijack_lock_return(const uint64_t* regs, uint64_t td)
+{
+    if(!__atomic_load_n(&shared_area.gp_probe.armed, __ATOMIC_ACQUIRE))
+        return 0;
+    uint64_t target = fpkg_p2_lock_return();
+    if(!target
+    || (fpkg_scope_for_thread(td) & FPKG_SCOPE_KIND_MASK)
+                                      != KSTUFF_FPKG_SCOPE_FPKG_MOUNT
+    || !current_fpkg_plaintext_session_pending())
+        return 0;
+    struct kstuff_fpkg_scope* scope = fpkg_p2_scope_slot(td);
+    if(!scope || __atomic_load_n(&scope->p2_slot, __ATOMIC_ACQUIRE))
+        return 0;
+    // Every frame up to verifyImage pushes rbp (14.22 sx_xlock 0x80e78f30 included), so its return slot is on the rbp chain.
+    uint64_t frame = regs[RBP];
+    for(int i = 0; i < FPKG_P2_MAX_FRAMES; i++)
+    {
+        if(frame < regs[RSP] || frame - regs[RSP] > FPKG_P2_MAX_STACK_SPAN)
+            return 0;
+        uint64_t ret, next;
+        if(kpeek64_checked(frame + 8, &ret))
+            return 0;
+        if(ret == target)
+        {
+            __atomic_store_n(&scope->p2_slot, frame + 8, __ATOMIC_RELEASE);
+            if(copy_u64_to_kernel(frame + 8, KSTUFF_FPKG_P2_TAG))
+            {
+                __atomic_store_n(&scope->p2_slot, 0, __ATOMIC_RELEASE);
+                return 0;
+            }
+            __atomic_fetch_add(&shared_area.gp_probe.p2_pending, 1,
+                               __ATOMIC_ACQ_REL);
+            __atomic_fetch_add(&shared_area.gp_probe.p2_hijacks, 1,
+                               __ATOMIC_RELAXED);
+            return 1;
+        }
+        if(kpeek64_checked(frame, &next) || next <= frame)
+            return 0;
+        frame = next;
+    }
+    return 0;
+}
+
+static int fpkg_p2_zero_kernel(uint64_t dst, uint64_t size)
+{
+    static const uint8_t zeros[0x200];
+    while(size)
+    {
+        uint64_t chunk = size < sizeof(zeros) ? size : sizeof(zeros);
+        if(copy_to_kernel(dst, zeros, chunk))
+            return EFAULT;
+        dst += chunk;
+        size -= chunk;
+    }
+    return 0;
+}
+
+/*
+ * State at verifyImage's sx_xlock return (14.22 0x8048ec8e): the thread owns
+ * SblPfs:sx, [rbp-0x138] == -1 and [rbp-0x140]/[rbp-0x148] == 0 so the stock
+ * tail frees nothing, r14 = FIH buffer (r8 arg), ebx = its size (*r9),
+ * [rbp+0x10] = superblock buffer, r13d = its capacity (*[rbp+0x18]),
+ * r15 = output buffer (rdx arg).  The DR-era mailbox emulation wrote the
+ * same data to the physical images of r14 and [rbp+0x10] (req[6]/req[7]).
+ */
+static uint64_t fpkg_p2_emulate_verify_image(uint64_t* regs)
+{
+    if(!__atomic_load_n(&shared_area.fpkg_plaintext_staging.ready,
+                        __ATOMIC_ACQUIRE)
+    || !current_fpkg_plaintext_session_pending())
+        return FPKG_P2_FAIL_NOT_PENDING;
+
+    const uint64_t frame = regs[RBP];
+    const uint64_t fih = regs[R14];
+    const uint64_t fih_size = (uint32_t)regs[RBX];
+    const uint64_t sblock_capacity = (uint32_t)regs[R13];
+    uint64_t sblock = 0;
+    uint64_t failure = 0;
+    if(!is_kernel_pointer(fih) || (fih & (FPKG_FIH_SIZE - 1)))
+        failure |= FPKG_P2_FAIL_FIH_BUFFER;
+    if(kpeek64_checked(frame + FPKG_P2_SBLOCK_ARG, &sblock)
+    || !is_kernel_pointer(sblock) || (sblock & (FPKG_FIH_SIZE - 1)))
+        failure |= FPKG_P2_FAIL_SBLOCK_BUFFER;
+    if(!is_kernel_pointer(regs[R15]))
+        failure |= FPKG_P2_FAIL_OUTPUT_BUFFER;
+    if(fih_size != FPKG_FIH_SIZE)
+        failure |= FPKG_P2_FAIL_FIH_SIZE;
+    if(sblock_capacity != FPKG_SUPERBLOCK_CAPACITY)
+        failure |= FPKG_P2_FAIL_SBLOCK_SIZE;
+    if(!failure && fih < sblock + FPKG_SUPERBLOCK_CAPACITY
+    && sblock < fih + FPKG_FIH_SIZE)
+        failure |= FPKG_P2_FAIL_OVERLAP;
+    if(failure)
+        return failure;
+
+    uint64_t latch_td = 0;
+    if(!consume_current_fpkg_plaintext_latch(&latch_td))
+        return FPKG_P2_FAIL_LATCH;
+    struct kstuff_fpkg_plaintext_staging* staging =
+        &shared_area.fpkg_plaintext_staging;
+    if(__atomic_load_n(&staging->td, __ATOMIC_ACQUIRE) != latch_td
+    || !__atomic_load_n(&staging->ready, __ATOMIC_ACQUIRE))
+        return FPKG_P2_FAIL_STAGING;
+    if(!retain_current_fpkg_plaintext_key_pair(latch_td))
+        return FPKG_P2_FAIL_PAIR;
+
+    const uint16_t native_mode = FPKG_PFS_MODE_NATIVE_ENCRYPTED;
+    const struct
+    {
+        uint32_t command;
+        uint32_t status;
+        uint32_t ekey;
+        uint32_t skey;
+        uint64_t fih_read_size;
+        uint64_t sblock_read_size;
+    } fake_resp = {
+        .ekey = FPKG_PFS_PLAINTEXT_XTS_HANDLE,
+        .skey = FPKG_PFS_PLAINTEXT_CMAC_HANDLE,
+        .fih_read_size = fih_size,
+        .sblock_read_size = FPKG_SUPERBLOCK_SIZE,
+    };
+    _Static_assert(sizeof(fake_resp) == 32,
+                   "unexpected verifyImage response layout");
+    // no_key_success publishes the upper dword as ekey (XTS) and the lower as skey (CMAC).
+    const uint64_t packed_keys =
+        ((uint64_t)FPKG_PFS_PLAINTEXT_XTS_HANDLE << 32)
+      | FPKG_PFS_PLAINTEXT_CMAC_HANDLE;
+    if(copy_to_kernel(fih, staging->fih, sizeof(staging->fih))
+    || copy_to_kernel(sblock, staging->superblock, FPKG_SUPERBLOCK_SIZE)
+    || fpkg_p2_zero_kernel(sblock + FPKG_SUPERBLOCK_SIZE,
+                           FPKG_SUPERBLOCK_CAPACITY - FPKG_SUPERBLOCK_SIZE)
+    || copy_to_kernel(sblock + 0x1c, &native_mode, sizeof(native_mode))
+    || copy_to_kernel(frame + FPKG_P2_RESPONSE, &fake_resp, sizeof(fake_resp))
+    || copy_u64_to_kernel(frame + FPKG_P2_PACKED_KEYS, packed_keys))
+    {
+        (void)rollback_current_fpkg_plaintext_key_pair(latch_td);
+        return FPKG_P2_FAIL_COPY;
+    }
+    release_fpkg_plaintext_staging(latch_td);
+    // The stock tail from here unlocks SblPfs:sx, stores the handles, bswaps r15 and writes *r9 = fih_read_size.
+    regs[RIP] = (uint64_t)fpkg_pfs_verify_image_no_key_success;
+    METRIC_INC(verify_superblock_emulated);
+    observe_current_syscall_emulated();
+    return 0;
+}
+
+int try_handle_fpkg_p2_return(uint64_t* regs)
+{
+    if(!__atomic_load_n(&shared_area.gp_probe.p2_pending, __ATOMIC_ACQUIRE))
+        return 0;
+    uint64_t slot;
+    // [INFERENCE] AMD reports a non-canonical near-ret target at the ret itself; accept the post-pop shape too.
+    if(regs[RIP] == KSTUFF_FPKG_P2_TAG)
+        slot = regs[RSP] - 8;
+    else
+    {
+        uint64_t top;
+        if(kpeek64_checked(regs[RSP], &top) || top != KSTUFF_FPKG_P2_TAG)
+            return 0;
+        slot = regs[RSP];
+    }
+    // Only verifyImage's slot ever carries the tag, so the real return is known even if the bookkeeping is gone.
+    uint64_t target = fpkg_p2_lock_return();
+    uint64_t td;
+    if(!target || copy_current_thread_from_pcpu_cached(&td))
+        return 0;
+    __atomic_fetch_sub(&shared_area.gp_probe.p2_pending, 1, __ATOMIC_ACQ_REL);
+    regs[RSP] = slot + 8;
+    regs[RIP] = target;
+    struct kstuff_fpkg_scope* scope = fpkg_p2_scope_slot(td);
+    uint64_t expected = slot;
+    uint64_t failure = FPKG_P2_FAIL_SCOPE;
+    if(scope && __atomic_compare_exchange_n(&scope->p2_slot, &expected, 0, 0,
+                                            __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE))
+        failure = fpkg_p2_emulate_verify_image(regs);
+    if(failure)
+        __atomic_store_n(&shared_area.gp_probe.p2_last_failure, failure,
+                         __ATOMIC_RELEASE);
+    else
+        __atomic_fetch_add(&shared_area.gp_probe.p2_emulated, 1,
+                           __ATOMIC_RELAXED);
+    return 1;
+}
+#endif
+
 void handle_fpkg_trap(uint64_t* regs, uint32_t trapno)
 {
     if(trapno == 1)
@@ -1871,6 +2155,19 @@ void handle_fpkg_trap(uint64_t* regs, uint32_t trapno)
 
 void handle_fpkg_syscall(uint64_t* regs, int is_nmount, int is_fpkg)
 {
+#if KSTUFF_KELF_NO_TF
+    // A DR write raises #SX on 14.xx, so the only per-syscall work left is arming the SblPfs:sx poison for this nmount.
+#if KSTUFF_FPKG_P2
+    if(is_fpkg && is_nmount && current_fpkg_plaintext_session_pending()
+    && fpkg_p2_arm()
+    && start_syscall_with_exit_hook(regs, SYSCALL_EXIT_FPKG_P2_DISARM))
+        fpkg_p2_disarm();
+#else
+    (void)regs;
+    (void)is_nmount;
+    (void)is_fpkg;
+#endif
+#else
     uint64_t dbgregs_for_fpkg[6] = {
         (uint64_t)sceSblServiceMailbox, 0, 0, 0,
         0, 0x401
@@ -1911,4 +2208,5 @@ void handle_fpkg_syscall(uint64_t* regs, int is_nmount, int is_fpkg)
         dbgregs_for_fpkg[5] = 0x455; /* local DR0..DR3 + reserved bit 10 */
     }
     start_syscall_with_dbgregs(regs, dbgregs_for_fpkg);
+#endif
 }
