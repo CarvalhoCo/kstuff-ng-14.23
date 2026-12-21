@@ -106,6 +106,10 @@ static uint64_t mem_blocks[8];
 enum { KMALLOC_CHUNK_SIZE = 1 << 22 };
 #endif
 enum { KMALLOC_SLOTS = sizeof(mem_blocks) / sizeof(mem_blocks[0]) };
+#if KSTUFF_KELF_NO_TF
+// Once the KELF #GP hook owns TSS IST3, r0gdb's int9 gate (also IST3) can no longer run kernel calls, so the pool can't grow.
+static int kmalloc_pool_frozen;
+#endif
 
 static size_t align_up(size_t value, size_t alignment)
 {
@@ -114,6 +118,13 @@ static size_t align_up(size_t value, size_t alignment)
 
 static void kmalloc_add_block(size_t min_size)
 {
+#if KSTUFF_KELF_NO_TF
+    if(kmalloc_pool_frozen)
+    {
+        klog_printf("kstuff-ng: DIAG KB pool exhausted after IST3 handover (need 0x%lx)\n", (unsigned long)min_size);
+        die();
+    }
+#endif
     size_t block_size = align_up(min_size, 4096);
     if(block_size < KMALLOC_CHUNK_SIZE)
         block_size = KMALLOC_CHUNK_SIZE;
@@ -1978,6 +1989,18 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         kelf_entries[cpu] = (uint64_t)entry;
     }
     klog_printf("kstuff-ng: DIAG H8 kelf/uelf built for all cpus; installing IDT/TSS hooks\n"); usleep(120000);
+#if KSTUFF_KELF_NO_TF
+    // Sysent copies, the ShellCore sysentvec and later fpkg state are all allocated after the hooks go in; make sure one block holds them.
+    {
+        int room = 0;
+        for(int i = 0; i < KMALLOC_SLOTS; i += 2)
+            if(mem_blocks[i + 1] - mem_blocks[i] >= KMALLOC_CHUNK_SIZE / 2)
+                room = 1;
+        if(!room)
+            kmalloc_add_block(KMALLOC_CHUNK_SIZE);
+        kmalloc_pool_frozen = 1;
+    }
+#endif
     if(!r0gdb_rop_mode())
         r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) | 0x100);
 
