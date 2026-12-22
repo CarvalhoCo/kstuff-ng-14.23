@@ -101,7 +101,6 @@ static void p3_relay(const char* fmt, ...)
         return;
     if((size_t)n >= sizeof(line))
         n = sizeof(line) - 1;
-    p3_queue_put(&s_p3_klog, line, (size_t)n);
     uint64_t ms = p3_now_ms();
     char stamped[sizeof(line) + 32];
     int m = snprintf(stamped, sizeof(stamped), "%lu.%03lu %s",
@@ -163,7 +162,6 @@ static void* p3_writer(void* arg)
             if(m > 0)
             {
                 p3_queue_put(&s_p3_file, hb, (size_t)m < sizeof(hb) ? (size_t)m : sizeof(hb) - 1);
-                p3_queue_put(&s_p3_klog, hb, (size_t)m < sizeof(hb) ? (size_t)m : sizeof(hb) - 1);
             }
         }
         size_t len = p3_queue_take(&s_p3_file, batch);
