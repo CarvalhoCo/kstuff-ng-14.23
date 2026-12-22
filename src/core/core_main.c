@@ -4,6 +4,14 @@
 #include <sys/sysent.h>
 #include <sys/syscall.h>
 #include <signal.h>
+#include <pthread.h>
+#include <sys/cpuset.h>
+#include <sys/thr.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -1685,6 +1693,470 @@ static void kelf_test_trap(int sig)
     (void)sig;
     kelf_test_traps++;
 }
+
+#if KSTUFF_DIAG_MARKERS
+static volatile int diag_watch_go;
+static volatile int diag_watch_stop;
+static uint64_t diag_watch_addr;
+static void* diag_watch_fn(void* arg)
+{
+    (void)arg;
+    /* The main thread is pinned to one CPU; let the watcher run on any of them. */
+    uint8_t affinity[16];
+    memset(affinity, 0xff, sizeof(affinity));
+    long tid = 0;
+    thr_self(&tid);
+    cpuset_setaffinity(3, 1, tid, 16, (const cpuset_t*)affinity);
+    uint64_t last = 0;
+    while(!diag_watch_stop)
+    {
+        if(!diag_watch_go)
+        {
+            usleep(1000);
+            continue;
+        }
+        uint64_t v = 0;
+        if(copyout(&v, diag_watch_addr, 8) == 8 && v && v != last)
+        {
+            last = v;
+            char buf[48];
+            int n = snprintf(buf, sizeof(buf), "DIAGMARK 0x%lx\n", (unsigned long)v);
+            if(n > 0)
+                write(1, buf, (size_t)n);
+        }
+        usleep(1000);
+    }
+    return 0;
+}
+#endif
+#endif
+
+#if KSTUFF_DIAG_TEXTDUMP
+static int diag_send_all(int fd, const void* data, size_t len)
+{
+    const char* p = data;
+    while(len)
+    {
+        ssize_t n = send(fd, p, len, 0);
+        if(n <= 0)
+            return -1;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int diag_walk_pml2(uint64_t dmap, uint64_t cr3, uint64_t va,
+                          uint64_t* pml2_phys, uint64_t* pml2_idx)
+{
+    uint64_t pml = cr3;
+    for(int level = 39; level > 21; level -= 9)
+    {
+        uint64_t idx = (va & (0x1ffull << level)) >> (level - 3);
+        uint64_t entry = 0;
+        if(copyout(&entry, dmap + pml + idx, 8) != 8 || !(entry & 1))
+            return -1;
+        if(entry & 128)
+            return -2;
+        pml = entry & ((1ull << 52) - (1ull << 12));
+    }
+    *pml2_phys = pml;
+    *pml2_idx = (va >> 21) & 0x1ff;
+    return 0;
+}
+
+static int diag_map_2m(uint64_t dmap, uint64_t cr3, uint64_t phys, uint64_t* mapped_va)
+{
+    uint64_t pa = phys & ~0x1fffffull;
+    uint64_t va = dmap + pa;
+    uint64_t pml2 = 0, idx = 0;
+    int wr = diag_walk_pml2(dmap, cr3, va, &pml2, &idx);
+    if(wr)
+    {
+        klog_printf("kstuff-ng: MAP2M walk failed wr=%d va=0x%lx\n", wr, (unsigned long)va);
+        return -1;
+    }
+    uint64_t slot_phys = pml2 + idx * 8;
+    uint64_t cur = 0;
+    copyout(&cur, dmap + slot_phys, 8);
+    if(!(cur & 1))
+    {
+        uint64_t entry = pa | 0x1e3;
+        ssize_t w = copyin(dmap + slot_phys, &entry, 8);
+        klog_printf("kstuff-ng: MAP2M slot=0x%lx entry=0x%lx w=%zd\n",
+                    (unsigned long)slot_phys, (unsigned long)entry, w);
+        if(w != 8)
+            return -1;
+    }
+    if(mapped_va)
+        *mapped_va = va;
+    return 0;
+}
+
+static void ctl_reply(int fd, const char* fmt, ...)
+{
+    char out[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out, sizeof(out), fmt, ap);
+    va_end(ap);
+    if(n > 0)
+        diag_send_all(fd, out, (size_t)n < sizeof(out) ? (size_t)n : sizeof(out) - 1);
+}
+
+static void diag_ctl_server(uint64_t dmap, uint64_t cr3)
+{
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if(lfd < 0)
+    {
+        klog_printf("kstuff-ng: CTL socket failed errno=%d\n", errno);
+        return;
+    }
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(9997);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    int br = bind(lfd, (const struct sockaddr*)&sa, sizeof(sa));
+    int lr = listen(lfd, 4);
+    klog_printf("kstuff-ng: CTL bind=%d listen=%d errno=%d\n", br, lr, errno);
+    if(br || lr)
+        return;
+    for(;;)
+    {
+        int cfd = accept(lfd, 0, 0);
+        if(cfd < 0)
+        {
+            usleep(10000);
+            continue;
+        }
+        for(;;)
+        {
+            char line[512];
+            int n = 0;
+            int got = 0;
+            while(n < (int)sizeof(line) - 1)
+            {
+                char ch;
+                ssize_t r = recv(cfd, &ch, 1, 0);
+                if(r <= 0)
+                    break;
+                got = 1;
+                if(ch == '\n')
+                    break;
+                if(ch != '\r')
+                    line[n++] = ch;
+            }
+            line[n] = 0;
+            if(!got)
+                break;
+            if(!strcmp(line, "QUIT"))
+            {
+                ctl_reply(cfd, "BYE\nEND\n");
+                break;
+            }
+            if(!strcmp(line, "PING"))
+            {
+                ctl_reply(cfd, "PONG\nEND\n");
+            }
+            else if(!strncmp(line, "WALK ", 5))
+            {
+                unsigned long long uva = 0;
+                if(sscanf(line + 5, "%llx", &uva) != 1)
+                {
+                    ctl_reply(cfd, "ERR parse\nEND\n");
+                    continue;
+                }
+                uint64_t va = (uint64_t)uva;
+                uint64_t pml = cr3;
+                for(int level = 39; level >= 12; level -= 9)
+                {
+                    uint64_t idx = (va & (0x1ffull << level)) >> (level - 3);
+                    uint64_t entry = 0;
+                    ssize_t rr = copyout(&entry, dmap + pml + idx, 8);
+                    ctl_reply(cfd, "L%d idx=0x%lx pml=0x%lx rr=%zd entry=0x%lx\n",
+                              level, (unsigned long)idx, (unsigned long)pml,
+                              rr, (unsigned long)entry);
+                    if(rr != 8 || !(entry & 1))
+                        break;
+                    if((entry & 128) || level == 12)
+                        break;
+                    pml = entry & ((1ull << 52) - (1ull << 12));
+                }
+                uint64_t phys = virt2phys(va, 0, dmap, cr3);
+                ctl_reply(cfd, "PHYS 0x%lx\nEND\n", (unsigned long)phys);
+            }
+            else if(!strncmp(line, "V2P ", 4))
+            {
+                unsigned long long uva = 0;
+                if(sscanf(line + 4, "%llx", &uva) != 1)
+                {
+                    ctl_reply(cfd, "ERR parse\nEND\n");
+                    continue;
+                }
+                uint64_t phys = virt2phys((uint64_t)uva, 0, dmap, cr3);
+                ctl_reply(cfd, "PHYS 0x%lx\nEND\n", (unsigned long)phys);
+            }
+            else if(!strncmp(line, "READ ", 5))
+            {
+                unsigned long long uva = 0;
+                int len = 0;
+                if(sscanf(line + 5, "%llx %d", &uva, &len) != 2 || len <= 0 || len > 256)
+                {
+                    ctl_reply(cfd, "ERR parse\nEND\n");
+                    continue;
+                }
+                uint8_t buf[256];
+                memset(buf, 0, (size_t)len);
+                int r = phys_copyout(buf, (uint64_t)uva, (uint64_t)len, dmap, cr3);
+                char hex[513];
+                for(int j = 0; j < len; j++)
+                    snprintf(hex + j * 2, 3, "%02x", buf[j]);
+                ctl_reply(cfd, "READ r=%d bytes=%s\nEND\n", r, hex);
+            }
+            else if(!strncmp(line, "DREAD ", 6))
+            {
+                unsigned long long phys = 0;
+                int len = 0;
+                if(sscanf(line + 6, "%llx %d", &phys, &len) != 2 || len <= 0 || len > 256)
+                {
+                    ctl_reply(cfd, "ERR parse\nEND\n");
+                    continue;
+                }
+                uint8_t buf[256];
+                memset(buf, 0, (size_t)len);
+                ssize_t rr = copyout(buf, dmap + (uint64_t)phys, (size_t)len);
+                char hex[513];
+                for(int j = 0; j < len; j++)
+                    snprintf(hex + j * 2, 3, "%02x", buf[j]);
+                ctl_reply(cfd, "DREAD r=%zd bytes=%s\nEND\n", rr, hex);
+            }
+            else if(!strncmp(line, "MAPTEST ", 8))
+            {
+                unsigned long long phys = 0;
+                if(sscanf(line + 8, "%llx", &phys) != 1)
+                {
+                    ctl_reply(cfd, "ERR parse\nEND\n");
+                    continue;
+                }
+                uint64_t mva = 0;
+                int mr = diag_map_2m(dmap, cr3, (uint64_t)phys, &mva);
+                uint8_t buf[32];
+                memset(buf, 0, sizeof(buf));
+                ssize_t rr = -1;
+                if(!mr)
+                    rr = copyout(buf, dmap + (uint64_t)phys, sizeof(buf));
+                char hex[65];
+                for(size_t j = 0; j < sizeof(buf); j++)
+                    snprintf(hex + j * 2, 3, "%02x", buf[j]);
+                ctl_reply(cfd, "MAPTEST mr=%d r=%zd bytes=%s\nEND\n", mr, rr, hex);
+            }
+            else if(!strcmp(line, "MAPTEXT"))
+            {
+                uint64_t text_va = kdata_base - 0xce0000;
+                uint64_t text_phys0 = virt2phys(text_va, 0, dmap, cr3);
+                ctl_reply(cfd, "MAPTEXT text_va=0x%lx phys=0x%lx\n",
+                          (unsigned long)text_va, (unsigned long)text_phys0);
+                if(text_phys0 == (uint64_t)-1)
+                {
+                    ctl_reply(cfd, "ERR text virt2phys\nEND\n");
+                    continue;
+                }
+                int map_ok = 1;
+                for(uint64_t off = 0; off < 0xce0000; off += 0x200000)
+                {
+                    uint64_t p = virt2phys(text_va + off, 0, dmap, cr3);
+                    if(p == (uint64_t)-1 || diag_map_2m(dmap, cr3, p, 0))
+                    {
+                        map_ok = 0;
+                        ctl_reply(cfd, "ERR map off=0x%lx p=0x%lx\n",
+                                  (unsigned long)off, (unsigned long)p);
+                        break;
+                    }
+                }
+                if(!map_ok)
+                {
+                    ctl_reply(cfd, "END\n");
+                    continue;
+                }
+                uint8_t probe[32];
+                memset(probe, 0, sizeof(probe));
+                ssize_t pr = copyout(probe, dmap + text_phys0, sizeof(probe));
+                char phex[65];
+                for(size_t j = 0; j < sizeof(probe); j++)
+                    snprintf(phex + j * 2, 3, "%02x", probe[j]);
+                ctl_reply(cfd, "MAPTEXT probe r=%zd bytes=%s\n", pr, phex);
+                int fd = socket(AF_INET, SOCK_STREAM, 0);
+                if(fd >= 0 && pr == (ssize_t)sizeof(probe))
+                {
+                    struct sockaddr_in sa;
+                    memset(&sa, 0, sizeof(sa));
+                    sa.sin_family = AF_INET;
+                    sa.sin_port = htons(9999);
+                    sa.sin_addr.s_addr = htonl((192u << 24) | (168u << 16) | (2u << 8) | 228u);
+                    if(connect(fd, (const struct sockaddr*)&sa, sizeof(sa)) == 0)
+                    {
+                        char hdr[16];
+                        memcpy(hdr, "K1423TXT", 8);
+                        uint64_t tsize = 0xce0000;
+                        memcpy(hdr + 8, &tsize, 8);
+                        int ok = diag_send_all(fd, hdr, sizeof(hdr)) ? 0 : 1;
+                        static uint8_t chunk[0x8000];
+                        uint64_t off = 0;
+                        while(ok && off < tsize)
+                        {
+                            size_t n = tsize - off;
+                            if(n > sizeof(chunk))
+                                n = sizeof(chunk);
+                            ssize_t rr = copyout(chunk, dmap + text_phys0 + off, n);
+                            if(rr != (ssize_t)n || diag_send_all(fd, chunk, n))
+                            {
+                                ok = 0;
+                                ctl_reply(cfd, "ERR read at off=0x%lx rr=%zd\n",
+                                          (unsigned long)off, rr);
+                                break;
+                            }
+                            off += n;
+                        }
+                        ctl_reply(cfd, "MAPTEXT stream ok=%d bytes=0x%lx\nEND\n",
+                                  ok, (unsigned long)off);
+                    }
+                    else
+                    {
+                        ctl_reply(cfd, "ERR connect errno=%d\nEND\n", errno);
+                    }
+                    close(fd);
+                }
+                else
+                {
+                    if(fd >= 0)
+                        close(fd);
+                    ctl_reply(cfd, "END\n");
+                }
+            }
+            else
+            {
+                ctl_reply(cfd, "ERR unknown\nEND\n");
+            }
+        }
+        close(cfd);
+    }
+}
+
+static void diag_text_dump(uint64_t dmap, uint64_t cr3)
+{
+    const struct { const char* name; uint64_t va; } probes[] = {
+        {"doreti_iret", offsets.doreti_iret},
+        {"add_rsp_iret", offsets.add_rsp_iret},
+        {"justreturn", offsets.justreturn},
+        {"justreturn_pop", offsets.justreturn_pop},
+        {"wrmsr_ret", offsets.wrmsr_ret},
+        {"nop_ret", offsets.nop_ret},
+        {"pop_all_iret", offsets.pop_all_iret},
+        {"push_pop_all_iret", offsets.push_pop_all_iret},
+        {"rep_movsb_pop_rbp_ret", offsets.rep_movsb_pop_rbp_ret},
+        {"syscall_cfi_table_jmp_int3", offsets.syscall_cfi_table_jmp_int3},
+        {"cr0_load", offsets.cr0_load},
+        {"cr0_clear_store", offsets.cr0_clear_store},
+        {"cr0_write_ret", offsets.cr0_write_ret},
+        {"store_rax_rdi", offsets.store_rax_rdi},
+        {"savectx_cr0", kdata_base - 0xa95c0d},
+        {"resumectx_cr3", kdata_base - 0xa95a28},
+    };
+    uint64_t data_val = 0;
+    int data_r = phys_copyout(&data_val, kdata_base + 0x28d9ea0, 8, dmap, cr3);
+    klog_printf("kstuff-ng: TEXTPEEK data r=%d val=0x%lx\n",
+                data_r, (unsigned long)data_val);
+
+    uint64_t walk_va = offsets.doreti_iret;
+    uint64_t walk_pml = cr3;
+    for(int level = 39; level >= 12; level -= 9)
+    {
+        uint64_t idx = (walk_va & (0x1ffull << level)) >> (level - 3);
+        uint64_t entry = 0;
+        ssize_t rr = copyout(&entry, dmap + walk_pml + idx, 8);
+        klog_printf("kstuff-ng: TEXTPEEK walk lvl=%d idx=0x%lx pml=0x%lx rr=%zd entry=0x%lx\n",
+                    level, (unsigned long)idx, (unsigned long)walk_pml,
+                    rr, (unsigned long)entry);
+        if(rr != 8 || !(entry & 1))
+            break;
+        if((entry & 128) || level == 12)
+            break;
+        walk_pml = entry & ((1ull << 52) - (1ull << 12));
+    }
+    uint64_t probe_phys = virt2phys(offsets.doreti_iret, 0, dmap, cr3);
+    klog_printf("kstuff-ng: TEXTPEEK virt2phys va=0x%lx -> 0x%lx\n",
+                (unsigned long)offsets.doreti_iret, (unsigned long)probe_phys);
+    if(probe_phys != (uint64_t)-1)
+    {
+        uint8_t dmabuf[24];
+        memset(dmabuf, 0, sizeof(dmabuf));
+        ssize_t dm_r = copyout(dmabuf, dmap + probe_phys, sizeof(dmabuf));
+        char dmhex[sizeof(dmabuf) * 2 + 1];
+        for(size_t j = 0; j < sizeof(dmabuf); j++)
+            snprintf(dmhex + j * 2, 3, "%02x", dmabuf[j]);
+        klog_printf("kstuff-ng: TEXTPEEK dmap_read r=%zd bytes=%s\n", dm_r, dmhex);
+    }
+    for(size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++)
+    {
+        uint8_t code[24];
+        memset(code, 0, sizeof(code));
+        klog_printf("kstuff-ng: TEXTPEEK probe %s va=0x%lx\n",
+                    probes[i].name, (unsigned long)probes[i].va);
+        int pr = phys_copyout(code, probes[i].va, sizeof(code), dmap, cr3);
+        char hex[sizeof(code) * 2 + 1];
+        for(size_t j = 0; j < sizeof(code); j++)
+            snprintf(hex + j * 2, 3, "%02x", code[j]);
+        klog_printf("kstuff-ng: TEXTPEEK %s r=%d bytes=%s\n",
+                    probes[i].name, pr, hex);
+        usleep(50000);
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    klog_printf("kstuff-ng: TEXTPEEK socket fd=%d errno=%d\n", fd, errno);
+    if(fd >= 0)
+    {
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(9999);
+        sa.sin_addr.s_addr = htonl((192u << 24) | (168u << 16) | (2u << 8) | 228u);
+        int cr = connect(fd, (const struct sockaddr*)&sa, sizeof(sa));
+        klog_printf("kstuff-ng: TEXTPEEK connect r=%d errno=%d\n", cr, errno);
+        if(!cr)
+        {
+            const uint64_t text_start = kdata_base - 0xce0000;
+            const uint64_t text_size = 0xce0000;
+            char hdr[16];
+            memcpy(hdr, "K1423TXT", 8);
+            memcpy(hdr + 8, &text_size, 8);
+            int ok = diag_send_all(fd, hdr, sizeof(hdr)) ? 0 : 1;
+            static uint8_t chunk[0x8000];
+            uint64_t off = 0;
+            while(ok && off < text_size)
+            {
+                size_t n = text_size - off;
+                if(n > sizeof(chunk))
+                    n = sizeof(chunk);
+                if(phys_copyout(chunk, text_start + off, n, dmap, cr3)
+                || diag_send_all(fd, chunk, n))
+                {
+                    ok = 0;
+                    break;
+                }
+                off += n;
+                if((off & 0xfffff) == 0)
+                    klog_printf("kstuff-ng: TEXTPEEK sent 0x%lx\n", (unsigned long)off);
+            }
+            klog_printf("kstuff-ng: TEXTPEEK dump done ok=%d bytes=0x%lx\n",
+                        ok, (unsigned long)off);
+        }
+        close(fd);
+    }
+    diag_ctl_server(dmap, cr3);
+}
 #endif
 
 int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
@@ -1878,6 +2350,10 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     uint64_t kernel_dmap = get_dmap_base();
     uint64_t kernel_cr3 = r0gdb_read_cr3();
     klog_printf("kstuff-ng: DIAG H6 dmap=0x%lx cr3=0x%lx\n", (unsigned long)kernel_dmap, (unsigned long)kernel_cr3); usleep(120000);
+#if KSTUFF_DIAG_TEXTDUMP
+    diag_text_dump(kernel_dmap, kernel_cr3);
+    return 1;
+#endif
     uint64_t uelf_pml4 = find_empty_pml4_index(0);
     uint64_t dmem_pml4 = find_empty_pml4_index(1);
     if(uelf_pml4 == UINT64_MAX || dmem_pml4 == UINT64_MAX)
@@ -1906,6 +2382,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 #if KSTUFF_KELF_NO_TF
         "savectx_cr0"+zero,
         "resumectx_cr3"+zero,
+        "diag_marker_kernel"+zero,
 #endif
 #define KDATA_OFFSET(x) (#x)+zero,
 #define ABSOLUTE_OFFSET(x) (#x)+zero,
@@ -1936,6 +2413,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         // savectx/resumectx sit in the entry region whose layout matches across 14.xx.
         kdata_base - 0xa95c0d, // savectx_cr0
         kdata_base - 0xa95a28, // resumectx_cr3
+        shared_area_kernel + offsetof(struct shared_area_layout, diag_marker),
 #endif
 #define KDATA_OFFSET(x) offsets.x,
 #define ABSOLUTE_OFFSET(x) offsets.x,
@@ -2047,8 +2525,29 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         struct sigaction trap_sa = {0};
         trap_sa.sa_handler = kelf_test_trap;
         sigaction(SIGTRAP, &trap_sa, 0);
+#if KSTUFF_DIAG_MARKERS
+        diag_watch_addr = shared_area_kernel
+                        + offsetof(struct shared_area_layout, diag_marker);
+        uint64_t diag_seed = 0xdead0001;
+        if(copyin(diag_watch_addr, &diag_seed, 8) != 8)
+            klog_printf("kstuff-ng: DIAG H9s seed copyin failed\n");
+        diag_watch_go = 0;
+        diag_watch_stop = 0;
+        pthread_t diag_watch_td;
+        int diag_watch_rc = pthread_create(&diag_watch_td, 0, diag_watch_fn, 0);
+        klog_printf("kstuff-ng: DIAG H9w watcher rc=%d addr=0x%lx\n",
+                    diag_watch_rc, (unsigned long)diag_watch_addr); usleep(50000);
+        diag_watch_go = 1;
+        usleep(200000);
+#endif
         klog_printf("kstuff-ng: DIAG H9a user int3 through kelf/uelf\n"); usleep(120000);
         __asm__ volatile("int3");
+#if KSTUFF_DIAG_MARKERS
+        diag_watch_stop = 1;
+        if(!diag_watch_rc)
+            pthread_join(diag_watch_td, 0);
+        diag_watch_go = 0;
+#endif
         klog_printf("kstuff-ng: DIAG H9b user int3 came back, SIGTRAP seen=%d\n", kelf_test_traps); usleep(120000);
     }
 #endif

@@ -385,8 +385,18 @@ static inline int handle_kernel_trap_fast(uint64_t* regs, uint64_t rip)
 }
 #endif
 
+void uelf_diag_mark(uint64_t v)
+{
+#if KSTUFF_DIAG_MARKERS
+    *(volatile uint64_t*)&shared_area.diag_marker = v;
+#else
+    (void)v;
+#endif
+}
+
 void handle(uint64_t* regs)
 {
+    uelf_diag_mark(0x1010);
     METRIC_TIME_START(start_cycles);
 #define RETURN_HANDLE() do { METRIC_TIME(handle_cycles_total, handle_cycles_max, start_cycles); return; } while(0)
     METRIC_INC(handle_entries);
@@ -434,6 +444,7 @@ from_userspace:
         const int from_user = !!(regs[CS] & 3);
         if(from_user) //from userspace
         {
+            uelf_diag_mark(0x1011);
             //determine correct gsbase for userspace
             uint64_t pcb;
             uint64_t gsbase;
@@ -446,6 +457,7 @@ from_userspace:
             if(copy_to_wrmsr_args_cached(args))
                 RETURN_HANDLE();
         }
+        uelf_diag_mark(0x1012);
         //inject a fake #DB/#BP/#GP exception
         uint64_t stack;
 #ifndef FREEBSD
@@ -463,6 +475,7 @@ from_userspace:
                 stack = regs[RSP];
         }
         stack &= -16;
+        uelf_diag_mark(0x1013);
         if(have_error_code)
         {
             stack -= 48;
@@ -488,6 +501,7 @@ from_userspace:
         regs[EFLAGS] = 2;
         regs[RSP] = stack;
         regs[SS] = 0;
+        uelf_diag_mark(0x1014);
         }
     }
     else if(regs[RIP] == (uint64_t)syscall_before)
@@ -548,6 +562,7 @@ from_userspace:
 
 void main(uint64_t just_return)
 {
+    uelf_diag_mark(0x1000);
     METRIC_INC(uelf_main_entries);
     METRIC_TIME_START(start_cycles);
 #define RETURN_UELF_MAIN() do { \
@@ -560,20 +575,24 @@ void main(uint64_t just_return)
         METRIC_INC(uelf_main_trap_read_failures);
         RETURN_UELF_MAIN();
     }
+    uelf_diag_mark(0x1001);
     uint64_t jr_frame[5];
     if(copy_from_just_return_cached(jr_frame, just_return, sizeof(jr_frame)))
     {
         METRIC_INC(uelf_main_just_return_read_failures);
         RETURN_UELF_MAIN();
     }
+    uelf_diag_mark(0x1002);
     have_error_code = jr_frame[0];
     regs[RDX] = jr_frame[2];
     regs[RCX] = jr_frame[3];
     regs[RAX] = jr_frame[4];
     intno = regs[NREGS];
     handle(regs);
+    uelf_diag_mark(0x1020);
     if(copy_to_trap_frame_cached(regs, NREGS * sizeof(uint64_t)))
         METRIC_INC(uelf_main_trap_write_failures);
+    uelf_diag_mark(0x1021);
     METRIC_TIME(uelf_main_cycles_total, uelf_main_cycles_max, start_cycles);
 #undef RETURN_UELF_MAIN
 }

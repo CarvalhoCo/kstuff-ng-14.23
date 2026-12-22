@@ -27,6 +27,7 @@ extern cr0_write_ret
 %ifdef KELF_NO_TF
 extern savectx_cr0
 extern resumectx_cr3
+extern diag_marker_kernel
 %endif
 
 global _start
@@ -49,6 +50,19 @@ dq %%stack_after
 %%stack_after:
 dq 0 ; last argument of iret, also popped into rbp
 %endmacro
+
+%ifdef KELF_NO_TF
+; diagmark value: store an 8-byte progress marker to the shared-area watcher slot.
+%macro diagmark 1
+%ifdef KELF_DIAG_MARKERS
+section .data.qword
+%%diagval:
+dq (%1)
+section .text
+memcpy diag_marker_kernel, %%diagval, 8
+%endif
+%endmacro
+%endif
 
 ; pokew where, value
 %macro pokew 2
@@ -374,10 +388,16 @@ dq int3_entry
 dq 0
 
 int3_entry:
+%ifdef KELF_NO_TF
+diagmark 0x2001
+%endif
 memcpy regs_for_exit, int3_regs_stash, iret_rip
 memcpy regs_for_exit+iret_rip, int3_iret_frame, 40
 memcpy justreturn_bak, int3_justreturn-8, 40
 pokeq intno, 3
+%ifdef KELF_NO_TF
+diagmark 0x2002
+%endif
 dq doreti_iret
 dq nop_ret
 dq 0x20
@@ -388,6 +408,7 @@ dq 0
 main:
 %ifdef KELF_NO_TF
 ; savectx entered at its CR0 read stores CR0-CR4, IDTR, LDTR and TR into cr3_ctx and rets into after_read_cr3.
+diagmark 0x2010
 dq pop_all_iret
 times iret_rdi db 0
 dq cr3_ctx
@@ -430,10 +451,12 @@ dq 0
 
 after_read_cr3:
 %ifdef KELF_NO_TF
+diagmark 0x2020
 memcpy restore_cr3, cr3_ctx+0x68, 8
 memcpy rsi_for_userspace, cr3_ctx+0x68, 8
 pokeq cr3_ctx+0x68, uelf_cr3
 pokeq cr3_ctx+0x28, prepare_for_userspace
+diagmark 0x2030
 write_cr3_from_ctx
 %else
 memcpy restore_cr3, regs_stash_for_read_cr3+iret_rax, 8
