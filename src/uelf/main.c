@@ -90,6 +90,13 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
     {
         METRIC_INC(syscall_fix_dispatches);
         observe_syscall_armed(IS(mprotect) ? KSTUFF_SYSCALL_MPROTECT : KSTUFF_SYSCALL_MDBG_CALL);
+#if KSTUFF_KELF_NO_TF
+        if(IS(mprotect))
+        {
+            handle_syscall_mprotect_notf(regs);
+            RETURN_HANDLE_SYSCALL();
+        }
+#endif
         handle_syscall_fix(regs);
         RETURN_HANDLE_SYSCALL();
     }
