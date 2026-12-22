@@ -5,6 +5,7 @@
 #include "traps.h"
 #include "log.h"
 #include "syscall_fixes.h"
+#include "klogk.h"
 
 #ifndef FREEBSD
 
@@ -664,6 +665,7 @@ enum {
     FSELF_P3_FAIL_FRAME = 1 << 8,
     FSELF_P3_FAIL_HANDOFF = 1 << 9,
     FSELF_P3_FAIL_WOKEN = 1 << 10,
+    FSELF_P3_FAIL_XO = 1 << 11,
 };
 
 enum {
@@ -714,6 +716,49 @@ static const struct fself_p3_site s_p3_sites[] = {
 
 enum { FSELF_P3_SITES = sizeof(s_p3_sites) / sizeof(s_p3_sites[0]) };
 
+#if KSTUFF_KLOGK
+/* Same names as kstuff's relay ("kstuff-ng: DIAG P3 ev"), so kstuff-k lines read alike. */
+static const char* const s_p3_site_names[] = { "barrier", "finalize", "loadable", "verify", "segment", "block",
+                                               "multi", "x400", "x401", "x600", "x601", "x700" };
+_Static_assert(sizeof(s_p3_site_names) / sizeof(s_p3_site_names[0]) == FSELF_P3_SITES, "one name per site");
+static const char* const s_p3_outcome_names[] = { "native", "emulated", "denied", "swapped", "return", "xo",
+                                                   "stuck", "strand" };
+
+/* Counters with their own kstuff-k line; `every` = 0 logs only n = 1, 2, 4, ... (they can storm). */
+static const struct
+{
+    uint16_t offset;
+    uint8_t every;
+    char name[9];
+} s_p3_klog_counters[] = {
+    { __builtin_offsetof(struct kstuff_fself_p3, sleeps), 1, "sleep" },
+    { __builtin_offsetof(struct kstuff_fself_p3, wakes), 1, "wake" },
+    { __builtin_offsetof(struct kstuff_fself_p3, restarts), 1, "restart" },
+    { __builtin_offsetof(struct kstuff_fself_p3, handoffs), 1, "handoff" },
+    { __builtin_offsetof(struct kstuff_fself_p3, heals), 1, "heal" },
+    { __builtin_offsetof(struct kstuff_fself_p3, ctx_alias), 1, "alias" },
+    { __builtin_offsetof(struct kstuff_fself_p3, woken_giant), 1, "giant" },
+    { __builtin_offsetof(struct kstuff_fself_p3, handovers), 0, "handover" },
+    { __builtin_offsetof(struct kstuff_fself_p3, rearms), 0, "rearm" },
+    { __builtin_offsetof(struct kstuff_fself_p3, spins), 0, "spin" },
+    { __builtin_offsetof(struct kstuff_fself_p3, acquired), 0, "acquired" },
+    { __builtin_offsetof(struct kstuff_fself_p3, copy_tries), 0, "copy" },
+};
+
+static void fself_p3_klog_count(const uint64_t* counter, uint64_t n)
+{
+    const uint64_t offset = (uint64_t)((const char*)counter - (const char*)&shared_area.fself_p3);
+    for(size_t i = 0; i < sizeof(s_p3_klog_counters) / sizeof(s_p3_klog_counters[0]); i++)
+        if(s_p3_klog_counters[i].offset == offset)
+        {
+            if(s_p3_klog_counters[i].every || klogk_sampled(n))
+                KLOGK(KLOGK_ROUTINE, "P3 %s n=%lu holder=%lx", s_p3_klog_counters[i].name, n,
+                      __atomic_load_n(&shared_area.fself_p3.holder, __ATOMIC_RELAXED));
+            return;
+        }
+}
+#endif
+
 static int fself_p3_layout_ok(void)
 {
     const uint64_t base = (uint64_t)sceSblAuthMgrSmIsLoadable2;
@@ -744,22 +789,184 @@ static uint64_t* fself_p3_word(void)
 static void fself_p3_fail(uint64_t failure)
 {
     __atomic_store_n(&shared_area.fself_p3.last_failure, failure, __ATOMIC_RELEASE);
+    KLOGK(KLOGK_URGENT, "P3 fail 0x%lx", failure);
 }
 
 static void fself_p3_count(uint64_t* counter)
 {
+#if KSTUFF_KLOGK
+    fself_p3_klog_count(counter, __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED));
+#else
     __atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
+#endif
+}
+
+/* Trace outcomes; the relay (and kstuff-k) print them by name, in this order. */
+enum {
+    FSELF_P3_EV_NATIVE,
+    FSELF_P3_EV_EMULATED,
+    FSELF_P3_EV_DENIED,
+    FSELF_P3_EV_SWAPPED,
+    FSELF_P3_EV_RETURN,
+    FSELF_P3_EV_XO,
+    /* Watchdog: HELD past the limit (id = holder td low bits, value = age ms), shadow sleepers with no holder (value = age ms). */
+    FSELF_P3_EV_STUCK,
+    FSELF_P3_EV_STRAND,
+    FSELF_P3_EV_COUNT,
+};
+
+/* Site recorded for watchdog events that belong to no call site. */
+enum { FSELF_P3_SITE_NONE = 0xff };
+
+#if KSTUFF_KLOGK
+_Static_assert(sizeof(s_p3_outcome_names) / sizeof(s_p3_outcome_names[0]) == FSELF_P3_EV_COUNT,
+               "one name per trace outcome");
+
+static const char* fself_p3_site_name(uint8_t site)
+{
+    return site < FSELF_P3_SITES ? s_p3_site_names[site] : "-";
+}
+#endif
+
+static void fself_p3_trace(uint8_t site, uint8_t outcome, uint32_t id, uint16_t count, uint32_t value)
+{
+    uint64_t seq = __atomic_fetch_add(&shared_area.fself_p3.trace_seq, 1, __ATOMIC_ACQ_REL);
+    struct kstuff_fself_p3_event* ev = &shared_area.fself_p3.trace[seq % SHARED_FSELF_P3_TRACE_SLOTS];
+    ev->tsc = (uint32_t)(uelf_rdtsc() >> 16);
+    ev->site = site;
+    ev->outcome = outcome;
+    ev->count = count;
+    ev->id = id;
+    ev->value = value;
+    // A refused request, a nonzero SAMU status or a watchdog report is what a hang/denial post-mortem looks for first.
+    KLOGK(outcome == FSELF_P3_EV_DENIED || outcome == FSELF_P3_EV_STUCK || outcome == FSELF_P3_EV_STRAND
+          || (outcome == FSELF_P3_EV_RETURN && value) ? KLOGK_URGENT : KLOGK_ROUTINE,
+          "P3 %s %s id=%u n=%u v=0x%x", fself_p3_site_name(site),
+          outcome < FSELF_P3_EV_COUNT ? s_p3_outcome_names[outcome] : "?", id, (unsigned int)count, value);
+}
+
+/* UELF took the real lock for td at site index: the watchdog times the hold from here. */
+static void fself_p3_note_holder(uint64_t td, int index)
+{
+    __atomic_store_n(&shared_area.fself_p3.holder, td, __ATOMIC_RELEASE);
+    __atomic_store_n(&shared_area.fself_p3.holder_site, (uint64_t)index, __ATOMIC_RELAXED);
+    __atomic_store_n(&shared_area.fself_p3.holder_tsc, uelf_rdtsc() | 1, __ATOMIC_RELEASE);
+}
+
+/*
+ * Runs on every UELF entry.  A HELD real lock older than KSTUFF_FSELF_P3_STUCK_MS
+ * means its holder never came back (every later authmgr call, system ones too,
+ * then parks forever); flagged shadow sleepers while the real lock is not HELD
+ * have nobody to wake them.  Each is counted once and traced, and the stuck age
+ * keeps growing in the shared area for the relay.
+ */
+#if KSTUFF_KLOGK
+/* kstuff-k line when a watchdog age reaches 1, 2, 4, 8 ... s, once however many CPUs see it: the relay is not scheduled during a game. */
+static int fself_p3_watch_due(uint64_t* logged, uint64_t age_ms)
+{
+    const uint64_t age_s = age_ms / 1000;
+    uint64_t last = __atomic_load_n(logged, __ATOMIC_RELAXED);
+    return age_s > last && klogk_sampled(age_s)
+        && __atomic_compare_exchange_n(logged, &last, age_s, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+#endif
+
+static void fself_p3_watchdog(uint64_t real)
+{
+    struct kstuff_fself_p3* p3 = &shared_area.fself_p3;
+    const uint64_t per_ms = __atomic_load_n(&p3->tsc_per_ms, __ATOMIC_RELAXED);
+    if(!per_ms)
+        return;
+    const uint64_t now = uelf_rdtsc();
+    const uint64_t limit = KSTUFF_FSELF_P3_STUCK_MS * per_ms;
+    const int held = (real & ~0xfull) == KSTUFF_FSELF_P3_HELD;
+    const uint64_t since = held ? __atomic_load_n(&p3->holder_tsc, __ATOMIC_ACQUIRE) : 0;
+    if(since && now - since > limit)
+    {
+        const uint64_t age = (now - since) / per_ms;
+        __atomic_store_n(&p3->stuck_age_ms, age, __ATOMIC_RELAXED);
+        uint64_t reported = __atomic_load_n(&p3->stuck_reported, __ATOMIC_RELAXED);
+        if(reported != since
+        && __atomic_compare_exchange_n(&p3->stuck_reported, &reported, since, 0,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        {
+            const uint64_t td = __atomic_load_n(&p3->holder, __ATOMIC_ACQUIRE);
+            const uint64_t site = __atomic_load_n(&p3->holder_site, __ATOMIC_RELAXED);
+            __atomic_store_n(&p3->stuck_td, td, __ATOMIC_RELAXED);
+            __atomic_store_n(&p3->stuck_site, site, __ATOMIC_RELAXED);
+            __atomic_store_n(&p3->stuck_logged_s, 0, __ATOMIC_RELAXED);
+            fself_p3_count(&p3->stuck_holds);
+            fself_p3_trace((uint8_t)site, FSELF_P3_EV_STUCK, (uint32_t)td, 0, (uint32_t)age);
+        }
+#if KSTUFF_KLOGK
+        if(fself_p3_watch_due(&p3->stuck_logged_s, age))
+            KLOGK(KLOGK_URGENT, "P3 watchdog stuck td=%lx site=%s age_ms=%lu word=%lx shadow=%lx holds=%lu",
+                  __atomic_load_n(&p3->holder, __ATOMIC_RELAXED),
+                  fself_p3_site_name((uint8_t)__atomic_load_n(&p3->holder_site, __ATOMIC_RELAXED)), age, real,
+                  __atomic_load_n(&p3->shadow.word, __ATOMIC_RELAXED),
+                  __atomic_load_n(&p3->stuck_holds, __ATOMIC_RELAXED));
+#endif
+    }
+    const uint64_t s = __atomic_load_n(&p3->shadow.word, __ATOMIC_RELAXED);
+    uint64_t first = __atomic_load_n(&p3->strand_since, __ATOMIC_RELAXED);
+    if(!(s & FSELF_P3_SX_WAITERS) || held)
+    {
+        if(first)
+            __atomic_store_n(&p3->strand_since, 0, __ATOMIC_RELAXED);
+        return;
+    }
+    if(!first)
+    {
+        __atomic_compare_exchange_n(&p3->strand_since, &first, now | 1, 0,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        return;
+    }
+    uint64_t reported = __atomic_load_n(&p3->strand_reported, __ATOMIC_RELAXED);
+    if(now - first > limit && reported != first
+    && __atomic_compare_exchange_n(&p3->strand_reported, &reported, first, 0,
+                                   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    {
+        __atomic_store_n(&p3->strand_shadow, s, __ATOMIC_RELAXED);
+        __atomic_store_n(&p3->strand_word, real, __ATOMIC_RELAXED);
+        __atomic_store_n(&p3->strand_logged_s, 0, __ATOMIC_RELAXED);
+        fself_p3_count(&p3->strands);
+        fself_p3_trace(FSELF_P3_SITE_NONE, FSELF_P3_EV_STRAND, 0, 0, (uint32_t)((now - first) / per_ms));
+    }
+#if KSTUFF_KLOGK
+    if(now - first > limit && fself_p3_watch_due(&p3->strand_logged_s, (now - first) / per_ms))
+        KLOGK(KLOGK_URGENT, "P3 watchdog strand age_ms=%lu shadow=%lx word=%lx holder=%lx strands=%lu",
+              (now - first) / per_ms, s, real, __atomic_load_n(&p3->holder, __ATOMIC_RELAXED),
+              __atomic_load_n(&p3->strands, __ATOMIC_RELAXED));
+#endif
+}
+
+/* TSC calibration handshake with kstuff: it sets cal_req and enters UELF; the first entry that sees it stamps cal_tsc. */
+static void fself_p3_calibrate(void)
+{
+    uint64_t req = 1;
+    if(__atomic_load_n(&shared_area.fself_p3.cal_req, __ATOMIC_RELAXED) == 1)
+    {
+        const uint64_t now = uelf_rdtsc();
+        if(__atomic_compare_exchange_n(&shared_area.fself_p3.cal_req, &req, 0, 0,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            __atomic_store_n(&shared_area.fself_p3.cal_tsc, now, __ATOMIC_RELEASE);
+    }
 }
 
 void fself_p3_rearm(void)
 {
+    fself_p3_calibrate();
     uint64_t* word = fself_p3_word();
+    if(!word)
+        return;
     uint64_t expected = 1;
+    const uint64_t real = __atomic_load_n(word, __ATOMIC_RELAXED);
     // Only a native free word is re-poisoned; HELD, FREE and real owners are left alone.
-    if(word && __atomic_load_n(word, __ATOMIC_RELAXED) == 1
+    if(real == 1
     && __atomic_compare_exchange_n(word, &expected, KSTUFF_FSELF_P3_FREE, 0,
                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
         fself_p3_count(&shared_area.fself_p3.rearms);
+    fself_p3_watchdog(real);
 }
 
 /*
@@ -785,6 +992,19 @@ static uint64_t* fself_p3_shadow_word(void)
 static int fself_p3_release_locks(uint64_t td)
 {
     uint64_t* word = fself_p3_word();
+    const uint64_t since = __atomic_exchange_n(&shared_area.fself_p3.holder_tsc, 0, __ATOMIC_ACQ_REL);
+    if(since)
+    {
+        // Only the holder releases, so this read-compare-store has no competing writer.
+        const uint64_t held = uelf_rdtsc() - since;
+        if(held > __atomic_load_n(&shared_area.fself_p3.max_hold_ticks, __ATOMIC_RELAXED))
+        {
+            __atomic_store_n(&shared_area.fself_p3.max_hold_ticks, held, __ATOMIC_RELAXED);
+            __atomic_store_n(&shared_area.fself_p3.max_hold_site,
+                             __atomic_load_n(&shared_area.fself_p3.holder_site, __ATOMIC_RELAXED),
+                             __ATOMIC_RELAXED);
+        }
+    }
     __atomic_store_n(&shared_area.fself_p3.holder, 0, __ATOMIC_RELEASE);
     if(word)
     {
@@ -957,27 +1177,6 @@ static void fself_p3_finish(uint64_t* regs, const struct fself_p3_site* site, ui
 _Static_assert(SHARED_FSELF_P3_HDR_BACKUP == mini_syscore_header_size,
                "header backup must hold the mini-syscore header");
 
-/* Trace outcomes; the relay prints them by name. */
-enum {
-    FSELF_P3_EV_NATIVE,
-    FSELF_P3_EV_EMULATED,
-    FSELF_P3_EV_DENIED,
-    FSELF_P3_EV_SWAPPED,
-    FSELF_P3_EV_RETURN,
-};
-
-static void fself_p3_trace(uint8_t site, uint8_t outcome, uint32_t id, uint16_t count, uint32_t value)
-{
-    uint64_t seq = __atomic_fetch_add(&shared_area.fself_p3.trace_seq, 1, __ATOMIC_ACQ_REL);
-    struct kstuff_fself_p3_event* ev = &shared_area.fself_p3.trace[seq % SHARED_FSELF_P3_TRACE_SLOTS];
-    ev->tsc = (uint32_t)(uelf_rdtsc() >> 16);
-    ev->site = site;
-    ev->outcome = outcome;
-    ev->count = count;
-    ev->id = id;
-    ev->value = value;
-}
-
 /* Runs the real mailbox; its `ret` lands on doreti_iret's iretq with CS=0, whose #GP reaches fself_p3_handle_return. */
 static int fself_p3_call_mailbox(uint64_t* regs, int index, uint64_t td, uint64_t request,
                                  int swapped)
@@ -998,6 +1197,22 @@ static int fself_p3_call_mailbox(uint64_t* regs, int index, uint64_t td, uint64_
     regs[RDX] = request;
     regs[RIP] = (uint64_t)sceSblServiceMailbox;
     fself_p3_count(&shared_area.fself_p3.passthrough);
+    // Every SAMU call kstuff lets through (signed modules, swapped FSELF verifyHeader): the last one before a hang names the site.
+#if KSTUFF_KLOGK
+    uint64_t repeat = 0;
+    if(!swapped)
+    {
+        // One idle system thread passes ~30 signed calls/s through; repeats of the same thread and site are logged at n = 1, 2, 4, ...
+        const uint64_t key = td ^ (uint64_t)index;
+        if(__atomic_exchange_n(&shared_area.klogk.bulk_last, key, __ATOMIC_RELAXED) == key)
+            repeat = __atomic_add_fetch(&shared_area.klogk.bulk_repeats, 1, __ATOMIC_RELAXED);
+        else
+            __atomic_store_n(&shared_area.klogk.bulk_repeats, 0, __ATOMIC_RELAXED);
+    }
+    if(!repeat || klogk_sampled(repeat))
+        KLOGK(swapped ? KLOGK_ROUTINE : KLOGK_BULK, "P3 %s mailbox%s td=%lx req=%lx repeat=%lu",
+              s_p3_site_names[index], swapped ? " swapped" : "", td, request, repeat);
+#endif
     return 1;
 }
 
@@ -1024,6 +1239,14 @@ static int fself_p3_emulate_loadable(const uint64_t* regs, uint64_t request)
     uint16_t e_type;
     int is_ps4, have_authinfo;
     uint64_t authinfo[17];
+    // The caches are per-CPU UELF statics; authmgr's four context slots and recycled SAMU ids can make another
+    // module's context read back byte-identical on a CPU that last served it, so parse this header fresh.
+    s_context_cache.valid = 0;
+    s_header_cache.valid = 0;
+    // entry->ctx is one of authmgr's recycled context slots; if it now carries another id, its header is not this module's.
+    uint32_t slot_id;
+    if(copy_u32_from_kernel(&slot_id, entry->ctx + 0x1c) || slot_id != id)
+        fself_p3_count(&shared_area.fself_p3.ctx_alias);
     if(!get_context_fself_info(entry->ctx, &e_type, &is_ps4, authinfo, &have_authinfo))
     {
         fself_p3_fail(FSELF_P3_FAIL_AUTHINFO);
@@ -1096,6 +1319,74 @@ static int fself_p3_emulate_multi(uint64_t ctx, uint64_t request)
     return FSELF_P3_EMULATED;
 }
 
+#if KSTUFF_FSELF_P3_NOXO
+enum {
+    /* sceSblAuthMgrIsPS5Title's XO fallback list: u32 count, then up to 200 PAIDs from +8 (0x648 bytes, filled by SAMU cmd 0x700).
+     * "auth sm sx" + 0x48 = kdata+0x20a4690 on 14.22, and the 14.00 .data dump holds count=10 there. */
+    FSELF_P3_XO_LIST = 0x48,
+    FSELF_P3_XO_LIST_MAX = 200,
+};
+
+/*
+ * Every text wire (vm_fault_wire_range) and self-pager load picks the XO route through
+ * sceSblAuthMgrIsPS5Title (14.22 0x8049b7d0): XO when ((w>>8)&0xf)+((w>>20)&0xf00) is 0x101/0x102
+ * (w = header dword +8) and the PAID is not on the fallback list.  The XO route makes SAMU reserve the
+ * load area and pin it execute-only, so an emulated (CPU) copy of FSELF text into it is never valid.
+ * Listing the FSELF PAID makes the kernel take the plaintext-pager route that P3 emulates.
+ */
+static void fself_p3_deny_xo(int index, uint64_t header, uint32_t size)
+{
+    const uint64_t end = header + size;
+    uint32_t word8;
+    uint16_t n_entries, phnum;
+    uint64_t paid;
+    // Same PAID location as IsPS5Title: 16-aligned end of the program headers (extended info +0).
+    if(size < 32 || copy_u32_from_kernel(&word8, header + 8)
+    || copy_u16_from_kernel(&n_entries, header + 24))
+        return;
+    const uint64_t elf = header + 32 + 32ull * n_entries;
+    if(elf + 0x3a > end || copy_u16_from_kernel(&phnum, elf + 0x38))
+        return;
+    const uint64_t paid_at = (elf + 64 + 56ull * phnum + 15) & ~15ull;
+    if(paid_at + 8 > end || copy_u64_from_kernel(&paid, paid_at))
+        return;
+    uint32_t count = 0xffff;
+    if(((word8 >> 8) & 0xf) + ((word8 >> 20) & 0xf00) - 0x101u <= 1)
+    {
+        fself_p3_count(&shared_area.fself_p3.xo_eligible);
+        // UELF holds "auth sm sx" here, so neither another verifyHeader nor SAMU's list refresh (cmd 0x700, same lock) runs concurrently.
+        const uint64_t list = shared_area.fself_p3.lock + FSELF_P3_XO_LIST;
+        uint32_t i = 0;
+        uint64_t entry = 0;
+        if(copy_u32_from_kernel(&count, list) || count > FSELF_P3_XO_LIST_MAX)
+        {
+            fself_p3_fail(FSELF_P3_FAIL_XO);
+            count = 0xffff;
+        }
+        else
+        {
+            for(; i < count; i++)
+                if(copy_u64_from_kernel(&entry, list + 8 + 8ull * i) || entry == paid)
+                    break;
+            if(i < count && entry == paid)
+                fself_p3_count(&shared_area.fself_p3.xo_present);
+            // The PAID goes in before the count covers it, so a concurrent IsPS5Title never reads an unwritten slot.
+            else if(i < count || count == FSELF_P3_XO_LIST_MAX
+                 || copy_u64_to_kernel(list + 8 + 8ull * count, paid)
+                 || copy_u32_to_kernel(list, count + 1))
+                fself_p3_fail(FSELF_P3_FAIL_XO);
+            else
+            {
+                count++;
+                fself_p3_count(&shared_area.fself_p3.xo_listed);
+            }
+        }
+    }
+    // id = PAID low half, n = list count afterwards (0xffff: not XO-capable or list unusable), v = header dword +8.
+    fself_p3_trace(index, FSELF_P3_EV_XO, (uint32_t)paid, (uint16_t)count, word8);
+}
+#endif
+
 /*
  * verifyHeader (ctx = rbx, request +0x08 header PA, +0x10 size): an FSELF
  * header is swapped for the kernel's signed mini-syscore header so SAMU
@@ -1121,6 +1412,10 @@ static void fself_p3_verify_header(uint64_t* regs, int index, uint64_t td, uint6
         fself_p3_fail(FSELF_P3_FAIL_HEADER_PA);
         fself = 0;
     }
+#if KSTUFF_FSELF_P3_NOXO
+    if(fself)
+        fself_p3_deny_xo(index, header, size);
+#endif
     uint8_t* backup = shared_area.fself_p3.hdr_backup;
     const size_t backup_size = sizeof(shared_area.fself_p3.hdr_backup);
     if(fself)
@@ -1284,6 +1579,10 @@ static int is_fself_p3_tag(uint64_t value)
 static void fself_p3_unwind(uint64_t* regs, const uint64_t saved[8])
 {
     const uint64_t frame = regs[RBP];
+    // rax/rcx may still hold a tag (owner reads); they are dead after a void call, and a stale tag would make a later
+    // unrelated #GP in this thread look like a lock fault (a handover of the real lock and a clobbered register).
+    regs[RAX] = 0;
+    regs[RCX] = 0;
     regs[RBX] = saved[1];
     regs[R12] = saved[2];
     regs[R13] = saved[3];
@@ -1324,8 +1623,16 @@ static int fself_p3_handle_woken(uint64_t* regs, uint64_t td)
     uint64_t* word = fself_p3_word();
     if(!word || !fself_p3_sx_frame(regs, saved))
         return 0;
-    fself_p3_count(&shared_area.fself_p3.wakes);
     const int index = fself_p3_site_for(saved[7]);
+    // rbx is &Giant here when the contender dropped Giant to sleep (sx_xlock's re-take loop reloads rbx); only a
+    // known site proves that case is ours, so anything else is left to the stock #GP path before the shadow is touched.
+    if(regs[RBX] != shared_area.fself_p3.shadow_va)
+    {
+        if(index < 0)
+            return 0;
+        fself_p3_count(&shared_area.fself_p3.woken_giant);
+    }
+    fself_p3_count(&shared_area.fself_p3.wakes);
     uint64_t* shadow = fself_p3_shadow_word();
     const uint64_t fake = shared_area.fself_p3.fake_owner;
     int acquired = 0;
@@ -1350,7 +1657,7 @@ static int fself_p3_handle_woken(uint64_t* regs, uint64_t td)
     fself_p3_unwind(regs, saved);
     if(acquired)
     {
-        __atomic_store_n(&shared_area.fself_p3.holder, td, __ATOMIC_RELEASE);
+        fself_p3_note_holder(td, index);
         fself_p3_count(&shared_area.fself_p3.acquired);
         fself_p3_dispatch(regs, index, td);
         return 1;
@@ -1386,19 +1693,20 @@ int try_handle_fself_p3_gp(uint64_t* regs)
     const uint64_t lock = __atomic_load_n(&shared_area.fself_p3.lock, __ATOMIC_ACQUIRE);
     const uint64_t shadow_va = shared_area.fself_p3.shadow_va;
     const uint64_t fake = shared_area.fself_p3.fake_owner;
-    if(regs[RBX] == shadow_va && shadow_va)
+    if(regs[RBX] == shadow_va && shadow_va && (reg == R13 || reg == RCX))
     {
         // Owner read of a shadow taken by a woken thread: a non-running owner sends this one to sleep.
-        if(reg == R13 || reg == RCX)
-        {
-            regs[reg] = fake;
-            return 1;
-        }
-        // The success path's td_locks++ through [rbp-0x50]; r13/r14 hold the guard address there, never a tag.
-        if(regs[RAX] == KSTUFF_FSELF_P3_WOKEN)
-            return fself_p3_handle_woken(regs, td);
-        return 0;
+        regs[reg] = fake;
+        return 1;
     }
+    // The success path's td_locks++ through rax = [rbp-0x50] = WOKEN; r13/r14 hold the guard address there, never a tag.
+    // rbx is the shadow, or &Giant after the re-take loop, so the planted slot (and in handle_woken the frame) decides.
+    uint64_t planted;
+    if(regs[RAX] == KSTUFF_FSELF_P3_WOKEN && shadow_va
+    && !kpeek64_checked(regs[RBP] + FSELF_P3_SX_OWNER, &planted) && planted == KSTUFF_FSELF_P3_WOKEN)
+        return fself_p3_handle_woken(regs, td);
+    if(regs[RBX] == shadow_va && shadow_va)
+        return 0;
     uint64_t saved[8];
     // Data-only proof of sx_xlock on this lock (its .text is execute-only on 14.00): rbx = sx, r12 = curthread, guard copy.
     const int in_sx_xlock = regs[RBX] == lock && regs[R12] == td && fself_p3_sx_frame(regs, saved);
@@ -1447,7 +1755,7 @@ int try_handle_fself_p3_gp(uint64_t* regs)
     if(!__atomic_compare_exchange_n(word, &old, KSTUFF_FSELF_P3_HELD | (old & 0xf), 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
         return 1;
-    __atomic_store_n(&shared_area.fself_p3.holder, td, __ATOMIC_RELEASE);
+    fself_p3_note_holder(td, acquire_index);
     fself_p3_close_shadow();
     fself_p3_count(&shared_area.fself_p3.acquired);
     fself_p3_unwind(regs, saved);
@@ -1508,16 +1816,17 @@ void fself_p3_handle_return(uint64_t* regs)
     regs[RSP] += sizeof(frame);
     regs[site->result] = status;
     regs[RIP] = fself_p3_after_unlock(site);
-    // The lock is released only by the thread UELF took it for.
+    // The lock is released only by the thread UELF took it for, through its own unlock call, so sleepers are handed off.
     uint64_t current;
-    if(!copy_current_thread_from_pcpu_cached(&current) && current == td
-    && __atomic_load_n(&shared_area.fself_p3.holder, __ATOMIC_ACQUIRE) == td)
-        fself_p3_release(regs, site, td);
-    else
+    if(!copy_current_thread_from_pcpu_cached(&current) && current
+    && __atomic_load_n(&shared_area.fself_p3.holder, __ATOMIC_ACQUIRE) == current)
     {
-        fself_p3_fail(FSELF_P3_FAIL_RETURN);
-        fself_p3_release_if_holder();
+        if(current != td)
+            fself_p3_fail(FSELF_P3_FAIL_RETURN);
+        fself_p3_release(regs, site, current);
     }
+    else
+        fself_p3_fail(FSELF_P3_FAIL_RETURN);
 }
 #endif
 

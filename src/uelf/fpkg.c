@@ -9,6 +9,7 @@
 #include "fpu.h"
 #include "fpkg-control.h"
 #include "fpkg-firmware-profile.h"
+#include "klogk.h"
 
 extern char sceSblServiceMailbox[];
 extern char sceSblServiceMailbox_lr_verifySuperBlock[];
@@ -1968,6 +1969,7 @@ static void fpkg_p2_idx_fail(uint64_t failure)
 {
     __atomic_store_n(&shared_area.gp_probe.idx_last_failure, failure,
                      __ATOMIC_RELEASE);
+    KLOGK(KLOGK_URGENT, "P2 idx fail 0x%lx", failure);
 }
 
 static uint64_t fpkg_p2_idx_return(int cmac)
@@ -2063,8 +2065,12 @@ static void fpkg_p2_restore_sx(uint64_t pa, uint64_t poison, int flagged_only)
                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
         {
             if(old & FPKG_P2_SX_WAITERS)
+            {
                 __atomic_fetch_add(&shared_area.gp_probe.heals, 1,
                                    __ATOMIC_RELAXED);
+                KLOGK(KLOGK_URGENT, "P2 heal %s word=0x%lx",
+                      poison == KSTUFF_IDX_LOCK_POISON ? "kms" : "sbl", old);
+            }
             return;
         }
     }
@@ -2152,8 +2158,11 @@ static void fpkg_p2_reserve_indices(void)
         {
             __atomic_fetch_and(qwords[i], ~masks[i], __ATOMIC_SEQ_CST);
             if(reserved & bit)
+            {
                 __atomic_fetch_add(&shared_area.gp_probe.idx_rereserved, 1,
                                    __ATOMIC_RELAXED);
+                KLOGK(KLOGK_ROUTINE, "P2 idx rereserve bit=%d", i);
+            }
             reserved |= bit;
         }
         else if(!(reserved & bit))
@@ -2176,8 +2185,11 @@ static void fpkg_p2_reserve_indices(void)
                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
         {
             if(next != release)
+            {
                 __atomic_fetch_add(&shared_area.gp_probe.heals, 1,
                                    __ATOMIC_RELAXED);
+                KLOGK(KLOGK_URGENT, "P2 heal kms-held word=0x%lx", held);
+            }
             break;
         }
         if((held & ~0xfull) != KSTUFF_IDX_LOCK_HELD)
@@ -2228,8 +2240,14 @@ static int fpkg_p2_arm(struct kstuff_fpkg_scope* scope, uint64_t locks)
         __atomic_fetch_add(&shared_area.gp_probe.idx_armed, 1,
                            __ATOMIC_ACQ_REL);
     if(added)
+    {
         __atomic_fetch_add(&shared_area.gp_probe.arm_calls, 1,
                            __ATOMIC_RELAXED);
+        KLOGK(KLOGK_ROUTINE, "P2 arm locks=0x%lx td=%lx sbl=%lu kms=%lu", added,
+              __atomic_load_n(&scope->td, __ATOMIC_RELAXED),
+              __atomic_load_n(&shared_area.gp_probe.armed, __ATOMIC_RELAXED),
+              __atomic_load_n(&shared_area.gp_probe.idx_armed, __ATOMIC_RELAXED));
+    }
     fpkg_p2_rearm();
     return 1;
 }
@@ -2244,6 +2262,8 @@ static void fpkg_p2_disarm_scope(struct kstuff_fpkg_scope* scope, uint64_t mask)
         return;
     __atomic_fetch_add(&shared_area.gp_probe.disarm_calls, 1,
                        __ATOMIC_RELAXED);
+    KLOGK(KLOGK_ROUTINE, "P2 disarm locks=0x%lx td=%lx", dropped,
+          __atomic_load_n(&scope->td, __ATOMIC_RELAXED));
     if((dropped & FPKG_P2_LOCK_SBL)
     && !__atomic_sub_fetch(&shared_area.gp_probe.armed, 1, __ATOMIC_ACQ_REL))
         fpkg_p2_restore_sx(fpkg_p2_sbl_pa(), KSTUFF_GP_PROBE_POISON, 0);
@@ -2301,6 +2321,7 @@ static void fpkg_p2_cleanup_fail(uint64_t failure)
 {
     __atomic_store_n(&shared_area.gp_probe.cleanup_last_failure, failure,
                      __ATOMIC_RELEASE);
+    KLOGK(KLOGK_URGENT, "P2 cleanup fail 0x%lx", failure);
 }
 
 static uint64_t fpkg_p2_cleanup_mtx_return(void)
@@ -2362,6 +2383,7 @@ static uint64_t fpkg_p2_plant_cleanup(const uint64_t* regs, uint64_t td)
     }
     __atomic_fetch_add(&shared_area.gp_probe.cleanup_planted, 1,
                        __ATOMIC_RELAXED);
+    KLOGK(KLOGK_ROUTINE, "P2 cleanup planted td=%lx", td);
     return 0;
 }
 
@@ -2396,6 +2418,7 @@ int fpkg_p2_handle_cleanup_gp(uint64_t* regs, int reg)
             {
                 __atomic_fetch_add(&shared_area.gp_probe.cleanup_emulated, 1,
                                    __ATOMIC_RELAXED);
+                KLOGK(KLOGK_ROUTINE, "P2 cleanup emulated td=%lx", td);
                 observe_current_syscall_emulated();
             }
         }
@@ -2441,6 +2464,7 @@ static void fpkg_p2_release_scope(struct kstuff_fpkg_scope* scope)
 void fpkg_p2_syscall_exit(uint64_t flags)
 {
     __atomic_fetch_add(&shared_area.gp_probe.exit_hooks, 1, __ATOMIC_RELAXED);
+    KLOGK(KLOGK_ROUTINE, "P2 exit flags=0x%lx", flags);
     if(flags & SYSCALL_EXIT_FPKG_P2_DISARM)
     {
         struct kstuff_fpkg_scope* scope = fpkg_p2_current_scope();
@@ -2493,6 +2517,8 @@ static int fpkg_p2_plant_tag(struct kstuff_fpkg_scope* scope, uint64_t slot,
     }
     __atomic_fetch_add(&shared_area.gp_probe.p2_pending, 1, __ATOMIC_ACQ_REL);
     __atomic_fetch_add(&shared_area.gp_probe.p2_hijacks, 1, __ATOMIC_RELAXED);
+    KLOGK(KLOGK_ROUTINE, "P2 hijack tag=0x%lx slot=%lx td=%lx", tag, slot,
+          __atomic_load_n(&scope->td, __ATOMIC_RELAXED));
     return 1;
 }
 
@@ -2557,13 +2583,17 @@ int fpkg_p2_handle_idx_lock_gp(uint64_t* regs, int reg)
                                       __ATOMIC_ACQUIRE);
         if(!pa)
             return 0;
-        if(!(fpkg_p2_scope_armed(td) & FPKG_P2_LOCK_IDX))
+        const int foreign = !(fpkg_p2_scope_armed(td) & FPKG_P2_LOCK_IDX);
+        if(foreign)
             __atomic_fetch_add(&shared_area.gp_probe.idx_foreign, 1,
                                __ATOMIC_RELAXED);
+        KLOGK(KLOGK_ROUTINE, "P2 gp kms td=%lx foreign=%d", td, foreign);
         // The frame is intact until we resume, so the hijack can precede the restore.
         fpkg_p2_hijack_idx_return(regs, td);
         fpkg_p2_restore_sx(pa, KSTUFF_IDX_LOCK_POISON, 0);
-        fpkg_p2_note_restore(1);
+        // Only a foreign spinner needs the cooldown; after the FPKG thread's own extra kms acquire it hid the poison from the cmac getter.
+        if(foreign)
+            fpkg_p2_note_restore(1);
         __atomic_fetch_add(&shared_area.gp_probe.idx_gp_hits, 1,
                            __ATOMIC_RELAXED);
     }
@@ -2575,13 +2605,16 @@ int fpkg_p2_handle_idx_lock_gp(uint64_t* regs, int reg)
 void fpkg_p2_handle_sbl_gp(const uint64_t* regs, uint64_t td, uint64_t pa)
 {
     __atomic_fetch_add(&shared_area.gp_probe.sbl_gp_hits, 1, __ATOMIC_RELAXED);
-    if(!(fpkg_p2_scope_armed(td) & FPKG_P2_LOCK_SBL))
+    const int foreign = !(fpkg_p2_scope_armed(td) & FPKG_P2_LOCK_SBL);
+    if(foreign)
         __atomic_fetch_add(&shared_area.gp_probe.sbl_foreign, 1,
                            __ATOMIC_RELAXED);
+    KLOGK(KLOGK_ROUTINE, "P2 gp sbl td=%lx foreign=%d", td, foreign);
     // The frame is intact until we resume, so the hijack can precede the restore.
     fpkg_p2_hijack_lock_return(regs, td);
     fpkg_p2_restore_sx(pa, KSTUFF_GP_PROBE_POISON, 0);
-    fpkg_p2_note_restore(0);
+    if(foreign)
+        fpkg_p2_note_restore(0);
 }
 
 static int fpkg_p2_zero_kernel(uint64_t dst, uint64_t size)
@@ -2744,6 +2777,7 @@ static uint64_t fpkg_p2_emulate_clear_key(uint64_t* regs,
     || regs[R15] != FPKG_PFS_PLAINTEXT_CMAC_HANDLE)
     {
         __atomic_fetch_add(&shared_area.p2_clear.stock, 1, __ATOMIC_RELAXED);
+        KLOGK(KLOGK_ROUTINE, "P2 clear stock td=%lx", td);
         return 0;
     }
     const struct fpkg_firmware_profile* abi = get_fpkg_profile();
@@ -2763,6 +2797,7 @@ static uint64_t fpkg_p2_emulate_clear_key(uint64_t* regs,
     METRIC_INC(clear_key_emulated);
     observe_current_syscall_emulated();
     __atomic_fetch_add(&shared_area.p2_clear.emulated, 1, __ATOMIC_RELAXED);
+    KLOGK(KLOGK_ROUTINE, "P2 clear emulated td=%lx fail=0x%lx", td, failure);
     // The synthetic pair was this syscall's only SblPfs:sx target, so the poison stops here instead of at syscall exit.
     fpkg_p2_disarm_scope(scope, FPKG_P2_LOCK_SBL);
     uint64_t cleanup = fpkg_p2_plant_cleanup(regs, td);
@@ -2820,8 +2855,11 @@ int try_handle_fpkg_p2_return(uint64_t* regs)
         uint64_t failure = owned ? fpkg_p2_emulate_clear_key(regs, scope, td)
                                  : FPKG_P2_FAIL_CLEAR_SCOPE;
         if(failure)
+        {
             __atomic_store_n(&shared_area.gp_probe.p2_last_failure, failure,
                              __ATOMIC_RELEASE);
+            KLOGK(KLOGK_URGENT, "P2 clear fail 0x%lx td=%lx", failure, td);
+        }
         return 1;
     }
     if(tag != KSTUFF_FPKG_P2_TAG)
@@ -2837,6 +2875,7 @@ int try_handle_fpkg_p2_return(uint64_t* regs)
         }
         __atomic_fetch_add(&shared_area.gp_probe.idx_emulated, 1,
                            __ATOMIC_RELAXED);
+        KLOGK(KLOGK_ROUTINE, "P2 idx %s emulated td=%lx", cmac ? "cmac" : "xts", td);
         uint64_t done = cmac ? FPKG_P2_IDX_DONE_CMAC : FPKG_P2_IDX_DONE_XTS;
         // Both getters done: "kms" has nothing left to hook in this nmount.
         if(((__atomic_fetch_or(&scope->p2_armed, done, __ATOMIC_ACQ_REL) | done)
@@ -2853,6 +2892,8 @@ int try_handle_fpkg_p2_return(uint64_t* regs)
     else
         __atomic_fetch_add(&shared_area.gp_probe.p2_emulated, 1,
                            __ATOMIC_RELAXED);
+    KLOGK(failure ? KLOGK_URGENT : KLOGK_ROUTINE, "P2 verify %s td=%lx fail=0x%lx",
+          failure ? "failed" : "emulated", td, failure);
     return 1;
 }
 #endif

@@ -17,6 +17,93 @@
 #if KSTUFF_FPKG_P2 && !KSTUFF_KELF_NO_TF
 #error "KSTUFF_FPKG_P2 requires KSTUFF_KELF_NO_TF"
 #endif
+#ifndef KSTUFF_KLOGK
+#define KSTUFF_KLOGK 0
+#endif
+#if KSTUFF_KLOGK && !KSTUFF_KELF_NO_TF
+#error "KSTUFF_KLOGK requires KSTUFF_KELF_NO_TF"
+#endif
+
+#if KSTUFF_KLOGK
+/*
+ * kern.msgbuf on PS5 is Sony's "nanobug:PRIVLOG" text ring, not msgbufp: the
+ * sysctl (14.22 handler 0xffffffff806ba270 -> 0xffffffff809c02f0) copies this
+ * 128 KiB ring under its spin mutex and returns [pos, end) + [0, pos) once it
+ * has wrapped.  Kernel printf and syscall 601 append through 0xffffffff809bfda0.
+ * kdata offsets are the same on 14.00 and 14.22 (checked in the 14.00 dump).
+ */
+/* kdata offsets, identical in the 14.22 code and the 14.00 .data dump. */
+enum {
+    /* struct mtx "nanobug:PRIVLOG" (spin): lo_name, lo_flags, lo_data, witness, owner word at +0x18. */
+    KLOGK_PL_MTX = 0x2d21cd0,
+    /* u64 total bytes ever appended (= wrap * size + pos), then u64 record index (bytes, += 20 per append). */
+    KLOGK_PL_TOTAL = 0x2d21d10,
+    /* char text[0x20000]: what kern.msgbuf returns. */
+    KLOGK_PL_TEXT = 0x2d29d30,
+    /* uint8_t rec[0x4000]: one 20-byte record per append, indexed mod 0x4000. */
+    KLOGK_PL_REC = 0x2d49d30,
+    /* u64 wrap count, u32 enabled, u32 pos (0..0x20000 inclusive). */
+    KLOGK_PL_META = 0x2d5dd70,
+    /* uint32_t bitmap[0x200]: bit i set iff rec[i] starts a record. */
+    KLOGK_PL_BITMAP = 0x2d7ddd0,
+    KLOGK_PL_TEXT_SIZE = 0x20000,
+    KLOGK_PL_REC_SIZE = 0x4000,
+    KLOGK_PL_BITMAP_SIZE = KLOGK_PL_REC_SIZE / 8,
+    KLOGK_PL_REC_LEN = 20,
+    KLOGK_MTX_WORD = 0x18,
+};
+#define KLOGK_MTX_UNOWNED 4ull
+/* "nanobug:" "PRIVLOG\0" */
+#define KLOGK_PL_NAME0 0x3a6775626f6e616eull
+#define KLOGK_PL_NAME1 0x00474f4c56495250ull
+
+/* Refusal bits (kstuff_klogk.refused); the userland proof in core_main uses bits 0-11 for the same facts. */
+enum {
+    KLOGK_REFUSE_TRANSLATE = 1 << 12,   /* a page of the mutex/meta/text/rec/bitmap did not translate into DMEM */
+    KLOGK_REFUSE_POS = 1 << 13,         /* pos > 0x20000 */
+    KLOGK_REFUSE_TOTAL = 1 << 14,       /* total != wrap * 0x20000 + pos */
+    KLOGK_REFUSE_RECIDX = 1 << 15,      /* record index not a multiple of 20 */
+    KLOGK_REFUSE_RECORD = 1 << 16,      /* last record: not b0 12 00, bitmap bit clear, or old_total + len != total */
+};
+
+struct kstuff_klogk_bucket
+{
+    uint64_t tokens;
+    uint64_t tsc;
+};
+
+/* 4 KiB pages spanned by each region (none is page aligned). */
+enum { KLOGK_TEXT_PAGES = KLOGK_PL_TEXT_SIZE / 4096 + 1, KLOGK_REC_PAGES = KLOGK_PL_REC_SIZE / 4096 + 1,
+       KLOGK_BITMAP_PAGES = 2 };
+
+struct kstuff_klogk
+{
+    /* kdata base, published by kstuff after proving the PRIVLOG layout; 0 keeps UELF lines off. */
+    uint64_t kdata;
+    /* 0 unresolved, 1 ready, 2 refused (see `refused`). */
+    uint64_t state;
+    uint64_t refused;
+    /* DMEM offsets of the mutex owner word, total/recidx, meta, and of each page of text, rec and bitmap. */
+    uint64_t lock_pa;
+    uint64_t total_pa;
+    uint64_t meta_pa;
+    uint64_t text_pa[KLOGK_TEXT_PAGES];
+    uint64_t rec_pa[KLOGK_REC_PAGES];
+    uint64_t bitmap_pa[KLOGK_BITMAP_PAGES];
+    /* Line numbers handed out, dropped lines included: a gap in "kstuff-k: #n" is a drop. */
+    uint64_t seq;
+    uint64_t lines;
+    /* Drops: msg_lock still held after the bounded try; rate limit; refused or changed header. */
+    uint64_t busy;
+    uint64_t rate;
+    uint64_t bad;
+    /* Token buckets per class (KLOGK_ROUTINE, KLOGK_URGENT, KLOGK_BULK). */
+    struct kstuff_klogk_bucket buckets[3];
+    /* Last pass-through (td ^ site) and how many times in a row it repeated. */
+    uint64_t bulk_last;
+    uint64_t bulk_repeats;
+};
+#endif
 
 #if KSTUFF_KELF_NO_TF
 /* Non-canonical owner planted in a free sx lock word: the next acquirer's owner-state read faults with #GP. Tag differs from the 0xdeb7 crypt poison. */
@@ -118,6 +205,9 @@ enum { SHARED_FSELF_P3_CTX_SLOTS = 64 };
 
 enum { SHARED_FSELF_P3_TRACE_SLOTS = 128, SHARED_FSELF_P3_HDR_BACKUP = 0x6a0 };
 
+/* "auth sm sx" HELD, or shadow sleepers without a holder, for longer than this is reported as stuck. */
+#define KSTUFF_FSELF_P3_STUCK_MS 1000
+
 /* One authmgr call on an FSELF-relevant path, written by UELF and drained to klog by kstuff's relay. */
 struct kstuff_fself_p3_event
 {
@@ -189,6 +279,37 @@ struct kstuff_fself_p3
     uint64_t native_loads;
     uint64_t denied;
     uint64_t copy_tries;
+    /* KSTUFF_FSELF_P3_NOXO: FSELF headers IsPS5Title would send down the XO route, and of those the PAIDs added to / already on the XO fallback list. */
+    uint64_t xo_eligible;
+    uint64_t xo_listed;
+    uint64_t xo_present;
+    /* Watchdog.  rdtsc and site of the current HELD acquisition (0 when FREE); TSC ticks per ms, calibrated by kstuff (0 disables it). */
+    uint64_t holder_tsc;
+    uint64_t holder_site;
+    uint64_t tsc_per_ms;
+    /* Calibration handshake: kstuff sets cal_req = 1 and enters UELF, whose first entry stamps cal_tsc and clears cal_req. */
+    uint64_t cal_req;
+    uint64_t cal_tsc;
+    /* Longest completed hold and its site. */
+    uint64_t max_hold_ticks;
+    uint64_t max_hold_site;
+    /* Holds a UELF entry saw HELD for longer than KSTUFF_FSELF_P3_STUCK_MS (each hold counts once); the last one's thread, site and age, kept growing while it lasts. */
+    uint64_t stuck_holds;
+    uint64_t stuck_td;
+    uint64_t stuck_site;
+    uint64_t stuck_age_ms;
+    uint64_t stuck_reported;
+    /* Last whole-second age a kstuff-k watchdog line went out for (1, 2, 4 ... s), per kind. */
+    uint64_t stuck_logged_s;
+    uint64_t strand_logged_s;
+    /* Shadow sleepers flagged while the real lock is not HELD (nobody will wake them): first-seen tsc, strands older than the limit, last words seen. */
+    uint64_t strand_since;
+    uint64_t strand_reported;
+    uint64_t strands;
+    uint64_t strand_shadow;
+    uint64_t strand_word;
+    /* td_locks++ faults of parked contenders that took the shadow with rbx no longer the shadow (Giant re-take). */
+    uint64_t woken_giant;
     struct kstuff_fself_p3_sx shadow;
     /* Zeroed (TDS_INACTIVE); fake_owner + 0x400 points at its 16-aligned part. */
     uint32_t fake_state[8];
@@ -657,6 +778,9 @@ struct shared_area_layout
 #if KSTUFF_FSELF_P3
     struct kstuff_fself_p3 fself_p3;
 #endif
+#if KSTUFF_KLOGK
+    struct kstuff_klogk klogk;
+#endif
 #if KSTUFF_OBS
     struct kstuff_metrics metrics;
     struct kstuff_word_log word_log;
@@ -698,9 +822,14 @@ _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size
 #else
 #define KSTUFF_FSELF_P3_SIZE 0
 #endif
-#if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 14072 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE, "unexpected shared_area size");
+#if KSTUFF_KLOGK
+#define KSTUFF_KLOGK_SIZE sizeof(struct kstuff_klogk)
 #else
-_Static_assert(sizeof(struct shared_area_layout) == 7904 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE, "unexpected non-OBS shared_area size");
+#define KSTUFF_KLOGK_SIZE 0
+#endif
+#if KSTUFF_OBS
+_Static_assert(sizeof(struct shared_area_layout) == 14072 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_KLOGK_SIZE, "unexpected shared_area size");
+#else
+_Static_assert(sizeof(struct shared_area_layout) == 7904 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_KLOGK_SIZE, "unexpected non-OBS shared_area size");
 #endif
 _Static_assert(sizeof(struct shared_area_layout) <= SHARED_AREA_SIZE, "shared_area must fit in configured mapping");

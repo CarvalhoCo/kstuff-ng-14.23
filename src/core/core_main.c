@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <stdbool.h>
 #include <string.h>
+#include <time.h>
 #include "r0gdb.h"
 #include "offsets.h"
 #include "libkernel_getpid.h"
@@ -2321,10 +2322,95 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
             (void)getppid();
             klog_printf("kstuff-ng: DIAG FSELF P3 lock auth sm sx 0x%lx handle=%lu word=0x%lx (always armed)\n",
                         (unsigned long)lock, (unsigned long)handle, (unsigned long)kread8(lock + 0x18));
+            // UELF watchdog clock: two UELF entries (getppid) 50 ms apart stamp the TSC; a failed stamp leaves the watchdog off.
+            const uint64_t cal_req = p3 + __builtin_offsetof(struct kstuff_fself_p3, cal_req);
+            const uint64_t cal_tsc = p3 + __builtin_offsetof(struct kstuff_fself_p3, cal_tsc);
+            uint64_t tsc[2] = {0, 0};
+            struct timespec ts[2];
+            for(int i = 0; i < 2; i++)
+            {
+                uint64_t one = 1;
+                if(i)
+                    usleep(50000);
+                if(copyin(cal_req, &one, 8) != 8)
+                    break;
+                clock_gettime(CLOCK_MONOTONIC, &ts[i]);
+                (void)getppid();
+                if(!kread8(cal_req))
+                    tsc[i] = kread8(cal_tsc);
+            }
+            const uint64_t ns = tsc[1] ? (uint64_t)(ts[1].tv_sec - ts[0].tv_sec) * 1000000000ull
+                                         + (uint64_t)ts[1].tv_nsec - (uint64_t)ts[0].tv_nsec : 0;
+            uint64_t per_ms = tsc[0] && tsc[1] > tsc[0] && ns >= 1000000 ? (tsc[1] - tsc[0]) * 1000000ull / ns : 0;
+            if(per_ms && copyin(p3 + __builtin_offsetof(struct kstuff_fself_p3, tsc_per_ms), &per_ms, 8) != 8)
+                per_ms = 0;
+            klog_printf("kstuff-ng: DIAG FSELF P3 watchdog tsc_per_ms=%lu stuck_ms=%d watch_va=0x%lx (%s)\n",
+                        (unsigned long)per_ms, KSTUFF_FSELF_P3_STUCK_MS,
+                        (unsigned long)(p3 + __builtin_offsetof(struct kstuff_fself_p3, holder_tsc)),
+                        per_ms ? "armed" : "off");
         }
         else
             klog_printf("kstuff-ng: DIAG FSELF P3 auth sm sx not found at kdata+0x20a4648 (name=0x%lx word=0x%lx handle=0x%lx); FSELF hooks off\n",
                         (unsigned long)name, (unsigned long)word, (unsigned long)handle);
+    }
+#endif
+#if KSTUFF_KLOGK
+    {
+        // kern.msgbuf is Sony's "nanobug:PRIVLOG" ring in kdata .bss, not msgbufp (14.22 sysctl 0x806ba270 -> 0x809c02f0, appender
+        // 0x809bfda0); its offsets are the same in the 14.00 .data dump.  Each check sets its own bit so a refusal says which
+        // assumption broke.  Appenders run concurrently, so a torn snapshot (bits 0x80-0x800) is retried a few times.
+        uint64_t base = kdata_base;
+        uint64_t name = 0, flags = 0, owner = 0, total = 0, recidx = 0, wrap = 0, meta = 0;
+        uint32_t fail = fwver >= 0x1400 && fwver <= 0x1423 ? 0 : 0x1;
+        for(int attempt = 0; !(fail & 0x1) && attempt < 8; attempt++)
+        {
+            name = kread8(base + KLOGK_PL_MTX);
+            flags = kread8(base + KLOGK_PL_MTX + 8);
+            owner = kread8(base + KLOGK_PL_MTX + KLOGK_MTX_WORD);
+            total = kread8(base + KLOGK_PL_TOTAL);
+            recidx = kread8(base + KLOGK_PL_TOTAL + 8);
+            wrap = kread8(base + KLOGK_PL_META);
+            meta = kread8(base + KLOGK_PL_META + 8);
+            const uint32_t pos = (uint32_t)(meta >> 32);
+            const int name_in_range = name >= base && name < base + 0x2800000;
+            uint32_t rec_fail = 0x200 | 0x400 | 0x800;
+            if(recidx && !(recidx % KLOGK_PL_REC_LEN))
+            {
+                // Last record: b0 12 00, len:24, tid:32, tsc:64, old_total:16, and its start bit in the bitmap.
+                const uint64_t r = recidx - KLOGK_PL_REC_LEN;
+                uint8_t rec[KLOGK_PL_REC_LEN];
+                for(int i = 0; i < KLOGK_PL_REC_LEN; i++)
+                    rec[i] = (uint8_t)kread8(base + KLOGK_PL_REC + (r + i) % KLOGK_PL_REC_SIZE);
+                const uint32_t bitmap = (uint32_t)kread8(base + KLOGK_PL_BITMAP + r % KLOGK_PL_REC_SIZE / 32 * 4);
+                const uint32_t len = rec[3] | rec[4] << 8 | rec[5] << 16;
+                rec_fail = (rec[0] == 0xb0 && rec[1] == 0x12 && !rec[2] ? 0 : 0x200)
+                         | (bitmap >> (r % 32) & 1 ? 0 : 0x400)
+                         | (((rec[18] | rec[19] << 8) + len - total) & 0xffff ? 0x800 : 0);
+            }
+            else if(!recidx && !total)
+                rec_fail = 0;
+            fail = (name_in_range ? 0 : 0x2)
+                 | (name_in_range && kread8(name) == KLOGK_PL_NAME0 && kread8(name + 8) == KLOGK_PL_NAME1 ? 0 : 0x4)
+                 // lock_classes[0] is mtx_spin; LO_INITIALIZED 0x10000 (14.00 reads 0x30100).
+                 | (((uint32_t)flags >> 24 & 0xf) == 0 && (flags & 0x10000) ? 0 : 0x8)
+                 | (owner == KLOGK_MTX_UNOWNED || (owner >> 48) == 0xffff ? 0 : 0x10)
+                 | ((uint32_t)meta ? 0 : 0x20)
+                 | (pos <= KLOGK_PL_TEXT_SIZE ? 0 : 0x40)
+                 | (total == wrap * KLOGK_PL_TEXT_SIZE + pos ? 0 : 0x80)
+                 | (recidx % KLOGK_PL_REC_LEN ? 0x100 : 0)
+                 | rec_fail;
+            if(!(fail & 0xf80))
+                break;
+        }
+        uint64_t slot = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, klogk.kdata);
+        if(!fail && copyin(slot, &base, 8) == 8)
+            klog_printf("kstuff-ng: DIAG klogk privlog kdata+0x%x pos=0x%x wrap=%lu total=0x%lx rec=0x%lx (UELF lines: kstuff-k:)\n",
+                        (unsigned int)KLOGK_PL_TEXT, (unsigned int)(meta >> 32), (unsigned long)wrap,
+                        (unsigned long)total, (unsigned long)recidx);
+        else
+            klog_printf("kstuff-ng: DIAG klogk privlog refused fail=0x%x name=0x%lx flags=0x%lx owner=0x%lx meta=0x%lx wrap=%lu total=0x%lx rec=0x%lx; UELF lines off\n",
+                        (unsigned int)fail, (unsigned long)name, (unsigned long)flags, (unsigned long)owner,
+                        (unsigned long)meta, (unsigned long)wrap, (unsigned long)total, (unsigned long)recidx);
     }
 #endif
 #endif
