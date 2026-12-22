@@ -32,6 +32,16 @@ int a53_transport_msgbuf_read_window(uint32_t firmware, uint64_t address,
                                      void *out, uint32_t size);
 int a53_transport_msgbuf_publish_data(uint32_t firmware, uint64_t data_pa,
                                       const void *source, uint32_t size);
+int a53_transport_msgbuf_cache_sync(uint32_t firmware,
+                                    enum a53_core_lane lane);
+int a53_transport_msgbuf_self_test(uint32_t firmware);
+int a53_transport_msgbuf_read_probe(uint32_t firmware, enum a53_core_lane lane,
+                                    uint64_t address, void *out, uint32_t size,
+                                    uint32_t *status_out);
+int a53_transport_msgbuf_read_region(uint32_t firmware, uint64_t address,
+                                     void *out, uint32_t size,
+                                     uint64_t landing);
+int a53_transport_msgbuf_dump_bootlog(const char *path);
 /* 0: worker confirmed; 1: both lanes returned stock GET_BACKTRACE;
  * -1: transport or worker completion is uncertain. */
 int a53_transport_msgbuf_invoke_backtrace(uint32_t firmware,
