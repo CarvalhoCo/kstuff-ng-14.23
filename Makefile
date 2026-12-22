@@ -10,6 +10,8 @@ CFLAGS += -Wall -Werror -Os -g0
 # consumers. Without this, editing e.g. src/fpkg/fpkg_profiles.inc silently
 # leaves a stale object linked into kstuff.elf.
 CFLAGS += -MMD -MP
+# clang 23 treats the volatile-zero string offset idiom as an error under -Werror.
+CFLAGS += -Wno-string-plus-int
 FPKG_FW_14_PLUS ?= 1
 FPKG_RESUME_TIMEOUT_US ?= 60000000
 KSTUFF_OBS ?= 0
@@ -88,6 +90,7 @@ FPKG_WRITE_OBJ := $(FPKG_BUILD)/fpkg_write_embed.o
 YASM   ?= yasm
 NASM   ?= nasm
 HOSTCC ?= gcc
+KELF_LD ?= $(HOSTCC)
 HOSTAR    ?= ar
 HOSTSTRIP ?= strip
 
@@ -123,7 +126,7 @@ src/kelf.o: src/kelf.asm src/kelf_notf.inc src/structs.inc $(BUILD_CONFIG)
 	$(YASM) -f elf64 -g dwarf2 $(KELF_ASFLAGS) $< -o $@
 
 src/kelf: src/kelf.o
-	$(HOSTCC) -nostdlib -shared $< -o $@
+	$(KELF_LD) -nostdlib -shared $< -o $@
 
 src/blob_embed.o: src/blob_embed.c src/kelf src/uelf/uelf.bin $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
