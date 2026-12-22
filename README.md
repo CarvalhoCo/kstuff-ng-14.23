@@ -86,7 +86,7 @@ The **v1.05 release declares firmware support from 1.00 to 13.60**. DevKit and T
 <details>
 <summary><strong>Developer note: the optional 14.xx build switch</strong></summary>
 
-The Makefile exposes `FPKG_FW_14_PLUS=1`. This raises the FPKG policy ceiling to **14.10**, rather than enabling every 14.xx version. It is disabled by default and is not a claim of released or console-tested compatibility. See the [firmware policy](include/fpkg-firmware-policy.h) and [firmware profiles](include/fpkg-firmware-profile.h).
+The Makefile exposes `FPKG_FW_14_PLUS`. It raises the FPKG policy ceiling to **14.10**, rather than enabling every 14.xx version. This branch enables it by default; it is not a claim of released or console-tested compatibility. See the [firmware policy](include/fpkg-firmware-policy.h) and [firmware profiles](include/fpkg-firmware-profile.h).
 
 </details>
 
@@ -94,20 +94,24 @@ The Makefile exposes `FPKG_FW_14_PLUS=1`. This raises the FPKG policy ceiling to
 
 On 14.xx the hypervisor does not return a kernel-mode `#DB`, so the normal
 debug-register / single-step paths cannot complete. This branch adds a no-TF
-KELF/UELF path:
-
-```sh
-make -j"$(nproc)" \
-  KSTUFF_KELF_NO_TF=1 \
-  FPKG_FW_14_PLUS=1 \
-  KSTUFF_FPKG_P2=1
-```
+KELF/UELF path. On this branch it is the default, so a plain `make -j"$(nproc)"` builds it:
 
 - `KSTUFF_KELF_NO_TF=1` builds the KELF trap/CR0 path using `savectx`/`resumectx`
   and ret-terminated gadgets instead of TF single-step.
 - `FPKG_FW_14_PLUS=1` enables the 14.10 FPKG policy/profile tables.
 - `KSTUFF_FPKG_P2=1` enables the no-TF FPKG `verifyImage` path via `SblPfs:sx`
   lock-owner poisoning and return hijack; it requires `KSTUFF_KELF_NO_TF=1`.
+- `KSTUFF_FSELF_P3=1` enables no-TF FSELF (fake-signed executables) via `auth sm sx`
+  lock-owner poisoning; `KSTUFF_FSELF_P3_NOXO=1` keeps fake-signed modules off the
+  execute-only load path.
+- `KSTUFF_KLOGK` (on whenever P2 or P3 is) writes `kstuff-k:` event lines into the kernel log.
+
+To build for firmware that still has working single-step, turn the no-TF set off:
+
+```sh
+make -j"$(nproc)" KSTUFF_KELF_NO_TF=0 KSTUFF_FPKG_P2=0 KSTUFF_FSELF_P3=0 \
+  KSTUFF_FSELF_P3_NOXO=0 FPKG_FW_14_PLUS=0
+```
 
 Hardware-verified on a retail PS5 on firmware 14.10 with stock `elfldr`
 payload arguments: the build initializes, applies the ShellCore patches, and
@@ -166,7 +170,12 @@ The output is **`kstuff.elf`** in the repository root. To reproduce a specific p
 | :--- | :--- | :--- |
 | `PS5_PAYLOAD_SDK` | Set to your SDK installation | Selects the PS5 toolchain and target headers/libraries. |
 | `KSTUFF_OBS` | `0` | Set to `1` to compile additional observation counters. |
-| `FPKG_FW_14_PLUS` | `0` | Enables the optional FPKG policy described above. |
+| `FPKG_FW_14_PLUS` | `1` | Enables the optional FPKG policy described above. |
+| `KSTUFF_KELF_NO_TF` | `1` | 14.xx no-TF trap path. |
+| `KSTUFF_FPKG_P2` | `1` | No-TF FPKG hooks (needs `KSTUFF_KELF_NO_TF=1`). |
+| `KSTUFF_FSELF_P3` | `1` | No-TF FSELF hooks (needs `KSTUFF_KELF_NO_TF=1`). |
+| `KSTUFF_FSELF_P3_NOXO` | `1` | Keeps fake-signed modules off the execute-only path. |
+| `FPKG_A53_LD` | SDK `clang -fuse-ld=lld -Wl,--image-base=0` | Linker for the A53 FPKG worker. |
 | `FPKG_RESUME_TIMEOUT_US` | `60000000` | Sets the compiled FPKG resume timeout in microseconds. |
 
 ```sh

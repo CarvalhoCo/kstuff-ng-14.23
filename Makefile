@@ -10,22 +10,22 @@ CFLAGS += -Wall -Werror -Os -g0
 # consumers. Without this, editing e.g. src/fpkg/fpkg_profiles.inc silently
 # leaves a stale object linked into kstuff.elf.
 CFLAGS += -MMD -MP
-FPKG_FW_14_PLUS ?= 0
+FPKG_FW_14_PLUS ?= 1
 FPKG_RESUME_TIMEOUT_US ?= 60000000
 KSTUFF_OBS ?= 0
 KSTUFF_RIK_PROBE ?= 0
 # 14.xx: build the KELF trap path without ring-0 single-step (the hypervisor never returns a kernel #DB)
-KSTUFF_KELF_NO_TF ?= 0
+KSTUFF_KELF_NO_TF ?= 1
 KSTUFF_DIAG_SKIP_SHELLCORE ?= 0
 # 14.xx no-TF only: FPKG verifyImage via SblPfs:sx owner poisoning (P1) plus return-address hijack (P2)
-KSTUFF_FPKG_P2 ?= 0
+KSTUFF_FPKG_P2 ?= 1
 ifneq ($(KSTUFF_FPKG_P2),0)
 ifeq ($(KSTUFF_KELF_NO_TF),0)
 $(error KSTUFF_FPKG_P2 requires KSTUFF_KELF_NO_TF=1)
 endif
 endif
 # 14.xx no-TF only: FSELF authmgr emulation via "auth sm sx" owner poisoning (P3)
-KSTUFF_FSELF_P3 ?= 0
+KSTUFF_FSELF_P3 ?= 1
 ifneq ($(KSTUFF_FSELF_P3),0)
 ifeq ($(KSTUFF_KELF_NO_TF),0)
 $(error KSTUFF_FSELF_P3 requires KSTUFF_KELF_NO_TF=1)
@@ -44,7 +44,7 @@ ifeq ($(KSTUFF_KELF_NO_TF),0)
 $(error KSTUFF_KLOGK requires KSTUFF_KELF_NO_TF=1)
 endif
 endif
-KSTUFF_FSELF_P3_NOXO ?= 0
+KSTUFF_FSELF_P3_NOXO ?= 1
 CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
 ifneq ($(KSTUFF_KELF_NO_TF),0)
 KELF_ASFLAGS := -DKELF_NO_TF
@@ -94,7 +94,7 @@ HOSTSTRIP ?= strip
 HOSTOBJCOPY ?= objcopy
 
 FPKG_A53_CC := $(PS5_PAYLOAD_SDK)/bin/prospero-clang
-FPKG_A53_LD := $(PS5_PAYLOAD_SDK)/bin/clang
+FPKG_A53_LD ?= $(PS5_PAYLOAD_SDK)/bin/clang -fuse-ld=lld -Wl,--image-base=0
 FPKG_A53_OBJCOPY := $(PS5_PAYLOAD_SDK)/bin/llvm-objcopy
 
 UELF_OPT   ?= -O3
