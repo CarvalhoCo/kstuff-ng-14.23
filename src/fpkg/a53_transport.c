@@ -1719,6 +1719,9 @@ static int send_sdbgp_packet_ex(void *request, uint32_t request_size,
     uint32_t lo = core1 ? 0xfd000U : 0xf8000U;
     uint32_t sz = core1 ? 0xfe000U : 0xf9000U;
     uint32_t kick = core1 ? 0xfb000U : 0xf6000U;
+    /* Valid only for the pre-14.23 firmware profiles. 14.23 is deliberately
+     * excluded from msgbuf_firmware_supported: a 0xffffffff aperture wedges
+     * its MP4/A53 mailbox even when the write target is inside the buffer. */
     uint32_t aperture = far_write ? UINT32_MAX : (uint32_t)raw_size;
     failure_stage = "program mailbox";
     if (kwrite32(g_zcn_bar2 + hi, (uint32_t)(iommu >> 32)) != 0 ||
@@ -2259,6 +2262,7 @@ int a53_transport_msgbuf_far_write(uint32_t firmware, uint64_t target,
     const uint64_t expected_target = profile ?
         profile->worker_va + 0x87f00000ULL : 0;
     if (!profile || !msgbuf_firmware_supported(firmware) ||
+        firmware > 0x14100000U ||
         target != expected_target ||
         target < MSGBUF_DECI_PREFIX_SIZE ||
         target + source_size > ((expected_target + 0xfffU) & ~0xfffULL)) {
@@ -2596,3 +2600,335 @@ int a53_transport_write_worker_invoke(const void *plan,
         executed_lane, 1);
 }
 
+
+
+/* -------------------------------------------------------------------------
+ * 14.23 alias-L2 bootstrap helpers.
+ *
+ * The 14.23 MP4 mailbox closes the far-write aperture, so this path keeps
+ * every mailbox response inside the 2 MiB DMA buffer: a writable test alias
+ * verifies the L2 PTE update, a second R-X alias maps the worker executable,
+ * and the GET_MMU dispatch entry is raced to that alias.
+ * ------------------------------------------------------------------------- */
+enum {
+    ALIAS_1423_DS_VA = 0x88700000U,
+    ALIAS_1423_RESP_OFF = 0x4000U,
+    ALIAS_1423_PAYLOAD_OFF = 0x4068U,
+};
+
+static uint64_t alias_1423_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static int alias_1423_mdsr_state(struct msgbuf_mdsr_state *state) {
+    const uint64_t magic = 0xcbb3d18a1aa5daefULL;
+    uint64_t dma_size = 0, oberon = 0, magic_600 = 0, magic_700 = 0;
+    uint64_t magic_780 = 0, ds = 0;
+    if (!state || !g_mp4sc ||
+        kread64_checked(g_size_slot, &dma_size) != 0 ||
+        kread64_checked(g_mp4sc + 0x180, &oberon) != 0 ||
+        (oberon >> 40) != 0xffffffULL ||
+        oberon > UINT64_MAX - 0x780008ULL ||
+        kread64_checked(oberon + 0x700000, &magic_700) != 0 ||
+        kread64_checked(oberon + 0x780000, &magic_780) != 0)
+        return -1;
+    if (magic_700 == magic && magic_780 == magic)
+        ds = oberon + 0x700000;
+    else if (magic_700 == magic &&
+             kread64_checked(oberon + 0x600000, &magic_600) == 0 &&
+             magic_600 == magic)
+        ds = oberon + 0x600000;
+    if (!ds)
+        return -1;
+    state->fields = ds + 0x208;
+    state->ds_va = ALIAS_1423_DS_VA;
+    return msgbuf_mdsr_snapshot(state, dma_size);
+}
+
+int a53_transport_alias_dma_read_1423(uint32_t offset, void *dst,
+                                      uint32_t size) {
+    uint64_t buffer = 0;
+    if (!g_initialized || !dst || !size || offset > 0x200000U ||
+        size > 0x200000U - offset ||
+        kread64_checked(g_buffer_slot, &buffer) != 0 ||
+        (buffer >> 40) != 0xffffffULL || (buffer & 0xfffffULL) != 0)
+        return -1;
+    return kernel_copyout(buffer + offset, dst, size) == 0 ? 0 : -1;
+}
+
+int a53_transport_alias_dma_write_1423(uint32_t offset, const void *src,
+                                       uint32_t size) {
+    uint64_t buffer = 0;
+    if (!g_initialized || !src || !size || offset > 0x200000U ||
+        size > 0x200000U - offset ||
+        kread64_checked(g_buffer_slot, &buffer) != 0 ||
+        (buffer >> 40) != 0xffffffULL || (buffer & 0xfffffULL) != 0)
+        return -1;
+    return kernel_copyin(src, buffer + offset, size) == 0 ? 0 : -1;
+}
+
+int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
+                                  uint32_t spin_off, uint32_t spin_val,
+                                  uint32_t spin_ms) {
+    uint64_t started = sceKernelReadTsc();
+    uint64_t buffer = 0, iommu = 0, raw_size = 0, original_auth;
+    uint32_t sequence = 0, command = 0;
+    int fd = -1, kq = -1, result = -1;
+    if (!g_initialized || !request ||
+        request_size < sizeof(struct deci5s_cmd_hdr) ||
+        request_size > 0x1000U ||
+        (spin_ms && spin_off > 0x200000U - sizeof(uint32_t)))
+        return -1;
+    a53_transport_shutdown();
+    original_auth = swap_auth(SYSCORE_AUTH_ID);
+    if (open_transport_pair(&fd, &kq) != 0)
+        goto out;
+    if (kwrite32(g_state_addr, ~0x10U) != 0 ||
+        kwrite32(g_flags_addr, 0x210U) != 0 ||
+        kread64_checked(g_buffer_slot, &buffer) != 0 ||
+        kread64_checked(g_iommu_slot, &iommu) != 0 ||
+        kread64_checked(g_size_slot, &raw_size) != 0 ||
+        kread32_checked(g_mp4sc + 0x160, &sequence) != 0)
+        goto out;
+    if ((buffer >> 40) != 0xffffffULL || (buffer & 0xfffffULL) != 0 ||
+        !iommu || (iommu & 0xfffULL) != 0 ||
+        raw_size < 0x200000ULL || raw_size > UINT32_MAX ||
+        request_size > raw_size)
+        goto out;
+    sequence++;
+    command = (MP4_COREDUMP_CMD & 0xfffff000U) | (sequence & 0xffU);
+    if (kernel_copyin(request, buffer, request_size) != 0)
+        goto out;
+    if (kwrite32(g_zcn_bar2 + 0xf7000, (uint32_t)(iommu >> 32)) != 0 ||
+        kwrite32(g_zcn_bar2 + 0xf8000, (uint32_t)iommu) != 0 ||
+        kwrite32(g_zcn_bar2 + 0xf9000, (uint32_t)raw_size) != 0 ||
+        kwrite32(g_mp4sc + 0x160, sequence) != 0 ||
+        kwrite32(g_mp4sc + 0x164, command) != 0 ||
+        kwrite32(g_zcn_bar2 + 0xf6000, command) != 0)
+        goto out;
+    {
+        struct kevent event;
+        int events = 0;
+        memset(&event, 0, sizeof(event));
+        if (spin_ms) {
+            /* Keep overwriting the builder word until the coredump event is
+             * already queued; a fixed short spin can finish before A53 even
+             * starts command 1 under load. */
+            const uint64_t end = alias_1423_now_ms() + spin_ms;
+            const struct timespec poll_ts = {0, 0};
+            uint32_t writes = 0;
+            do {
+                if (kernel_copyin(&spin_val, buffer + spin_off,
+                                  sizeof(spin_val)) != 0)
+                    break;
+                if ((++writes & 0x1fU) == 0) {
+                    const int ev = kevent(kq, NULL, 0, &event, 1, &poll_ts);
+                    if (ev > 0 || (ev < 0 && errno != EINTR)) {
+                        events = ev;
+                        break;
+                    }
+                }
+            } while (alias_1423_now_ms() < end);
+        }
+        if (events == 0) {
+            const struct timespec timeout = {15, 0};
+            events = kevent_retry_eintr(kq, NULL, 0, &event, 1, &timeout);
+        }
+        if (events == 1 && (event.flags & EV_ERROR) == 0)
+            result = 0;
+    }
+out:
+    if (fd >= 0) {
+        uint32_t finish[2] = {8, 0};
+        if (ioctl(fd, IOCTL_FINISH, finish) < 0 && result == 0)
+            result = -1;
+    }
+    if (kq >= 0)
+        close(kq);
+    if (fd >= 0)
+        close(fd);
+    swap_auth(original_auth);
+    g_elapsed_ticks += sceKernelReadTsc() - started;
+    return result;
+}
+
+int a53_transport_alias_read_1423(uint64_t address, uint64_t landing,
+                                  void *out, uint32_t size) {
+    struct msgbuf_mdsr_state state;
+    uint64_t delta, scratch_offset, ring_size = 0x10000000ULL;
+    uint64_t armed_last, obs_offset, obs_size, obs_last;
+    uint8_t prefix[0x68];
+    int result = -1;
+    if (!g_initialized || !out || !size || landing <= address ||
+        landing - address < size || landing - address > 0x1b0000ULL)
+        return -1;
+    delta = landing - address;
+    armed_last = delta;
+    if (alias_1423_mdsr_state(&state) != 0)
+        return -1;
+    scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state.ds_va;
+    if (kernel_copyin(&scratch_offset, state.fields, 8) != 0 ||
+        kernel_copyin(&ring_size, state.fields + 8, 8) != 0 ||
+        kernel_copyin(&armed_last, state.fields + 0x10, 8) != 0 ||
+        kernel_copyin(&(uint64_t){(address - state.ds_va)},
+                      state.fields, 8) != 0 ||
+        msgbuf_read_mdsr_fields(state.fields, &obs_offset, &obs_size,
+                                &obs_last, NULL) != 0 ||
+        obs_offset != address - state.ds_va || obs_size != ring_size ||
+        obs_last != armed_last)
+        goto restore;
+    {
+        struct {
+            struct deci5s_cmd_hdr header;
+            struct sdbgp_read_command command;
+        } packet;
+        uint32_t magic = 0, text_size = 0;
+        memset(&packet, 0, sizeof(packet));
+        initialize_outer(&packet.header, sizeof(packet), 1);
+        packet.header.header.packet_size = ALIAS_1423_RESP_OFF;
+        packet.command.common.self_size = sizeof(packet.command);
+        packet.command.common.total_size = sizeof(packet.command);
+        packet.command.common.type = SDBGP_GET_MSGBUF;
+        if (a53_transport_alias_send_1423(&packet, sizeof(packet), 0, 0, 0) != 0 ||
+            a53_transport_alias_dma_read_1423(ALIAS_1423_RESP_OFF, prefix,
+                                             sizeof(prefix)) != 0)
+            goto restore;
+        memcpy(&magic, prefix, sizeof(magic));
+        memcpy(&text_size, prefix + 0x60, sizeof(text_size));
+        if (magic != DECI5S_MAGIC || text_size < delta ||
+            text_size > delta + 0x2000U ||
+            a53_transport_alias_dma_read_1423(ALIAS_1423_PAYLOAD_OFF, out,
+                                             size) != 0)
+            goto restore;
+    }
+    result = 0;
+restore:
+    if (msgbuf_mdsr_restore(&state) != 0) {
+        klog_printf("kstuff-ng: fpkg: [!] alias-1423 MDSR restore failed; reboot required\n");
+        fpkg_notify_critical("[!] CRITICAL FPKG install error: alias-1423 MDSR "
+                             "state could not be restored; reboot required");
+        return -1;
+    }
+    return result;
+}
+
+int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
+    struct msgbuf_mdsr_state state;
+    uint8_t request[0x80];
+    struct deci5s_cmd_hdr *header = (struct deci5s_cmd_hdr *)request;
+    struct sdbgp_read_command *cmd1 =
+        (struct sdbgp_read_command *)(request + sizeof(*header));
+    struct sdbgp_read_command *cmd2 =
+        (struct sdbgp_read_command *)(request + sizeof(*header) + sizeof(*cmd1));
+    uint64_t scratch_offset, ring_size = 0x10000000ULL;
+    uint64_t obs_offset, obs_size, obs_last;
+    int result = -1;
+    if (!g_initialized || target_va < 0x78004040ULL ||
+        target_va - 0x78004040ULL > 0xffffffffULL)
+        return -1;
+    if (alias_1423_mdsr_state(&state) != 0)
+        return -1;
+    /* Command 1 must give the host time to start spinning on 0x4044 before
+     * the command-2 response builder reads that word. Copy the loaded A53
+     * image (0x171140 bytes, landing in the safe gap at 0x88271140 instead
+     * of the old 0x8000-byte copy, which lost the race under load. */
+    const uint64_t offset = (0x88100000ULL - state.ds_va);
+    const uint64_t last = 0x171140ULL;
+    scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state.ds_va;
+    if (kernel_copyin(&scratch_offset, state.fields, 8) != 0 ||
+        kernel_copyin(&ring_size, state.fields + 8, 8) != 0 ||
+        kernel_copyin(&last, state.fields + 0x10, 8) != 0 ||
+        kernel_copyin(&offset, state.fields, 8) != 0 ||
+        msgbuf_read_mdsr_fields(state.fields, &obs_offset, &obs_size,
+                                &obs_last, NULL) != 0 ||
+        obs_offset != offset || obs_size != ring_size || obs_last != last)
+        goto restore;
+    memset(request, 0, sizeof(request));
+    initialize_outer(header, sizeof(request), 2);
+    header->header.packet_size = ALIAS_1423_RESP_OFF;
+    cmd1->common.self_size = sizeof(*cmd1);
+    cmd1->common.total_size = sizeof(*cmd1);
+    cmd1->common.type = SDBGP_GET_MSGBUF;
+    cmd2->common.self_size = sizeof(*cmd2);
+    cmd2->common.total_size = sizeof(*cmd2);
+    cmd2->common.type = SDBGP_GET_BACKTRACE;
+    cmd2->common.command_no = command_no;
+    result = a53_transport_alias_send_1423(
+        request, sizeof(request), 0x4044U,
+        (uint32_t)(target_va - 0x78004040ULL), 15000U);
+restore:
+    if (msgbuf_mdsr_restore(&state) != 0) {
+        klog_printf("kstuff-ng: fpkg: [!] alias-1423 race MDSR restore failed; reboot required\n");
+        fpkg_notify_critical("[!] CRITICAL FPKG install error: alias-1423 race "
+                             "MDSR state could not be restored; reboot required");
+        return -1;
+    }
+    return result;
+}
+
+int a53_transport_alias_invoke_worker_1423(
+        const void *records, uint32_t count, const void *snapshot,
+        uint32_t snapshot_size, uint64_t nonce,
+        struct fpkg_bootstrap_worker_result *out) {
+    enum { REQ_SIZE = 0x7A8U, PLAN_SIZE = 0x740U,
+           RESTORE_OFF = 0x10U + FPKG_BOOTSTRAP_COUNT * 16U,
+           RESULT_OFF = 0x58U };
+    uint8_t *request = NULL;
+    int result = -1;
+    if (!g_initialized || !records || count != FPKG_BOOTSTRAP_COUNT ||
+        !snapshot || snapshot_size != 0x290U || !out)
+        return -1;
+    request = calloc(1, REQ_SIZE);
+    if (!request)
+        return -1;
+    struct deci5s_cmd_hdr *hdr = (struct deci5s_cmd_hdr *)request;
+    initialize_outer(hdr, REQ_SIZE, 1);
+    hdr->header.packet_size = ALIAS_1423_RESP_OFF;
+    uint32_t *cmd = (uint32_t *)(request + sizeof(*hdr));
+    cmd[0] = 0x28U;
+    cmd[1] = 0x28U + PLAN_SIZE;
+    cmd[2] = 0x28U;
+    uint8_t *plan = request + 0x68U;
+    uint32_t magic = FPKG_BOOTSTRAP_DECI_MAGIC;
+    uint32_t count32 = FPKG_BOOTSTRAP_COUNT;
+    memcpy(plan, &nonce, sizeof(nonce));
+    memcpy(plan + 8, &magic, sizeof(magic));
+    memcpy(plan + 12, &count32, sizeof(count32));
+    memcpy(plan + 0x10U, records, count * sizeof(struct fpkg_bootstrap_record));
+    memcpy(plan + RESTORE_OFF, snapshot, snapshot_size);
+    if (a53_transport_alias_send_1423(request, REQ_SIZE, 0, 0, 0) != 0)
+        goto out;
+    {
+        uint8_t response[0x68];
+        struct {
+            uint64_t nonce;
+            uint32_t marker;
+            uint32_t counters;
+        } reply;
+        uint32_t response_magic = 0;
+        if (a53_transport_alias_dma_read_1423(ALIAS_1423_RESP_OFF, response,
+                                             sizeof(response)) != 0)
+            goto out;
+        memcpy(&response_magic, response, sizeof(response_magic));
+        if (response_magic != DECI5S_MAGIC) {
+            klog_printf("kstuff-ng: fpkg: [!] alias-1423 worker response magic 0x%x\n",
+                        response_magic);
+            goto out;
+        }
+        memcpy(&reply, response + RESULT_OFF, sizeof(reply));
+        memset(out, 0, sizeof(*out));
+        out->nonce = reply.nonce;
+        out->marker = reply.marker;
+        out->status = reply.counters & 0xffU;
+        out->index = (reply.counters >> 8) & 0xffU;
+        out->verified = (reply.counters >> 16) & 0xffU;
+        out->publications = (reply.counters >> 24) & 0xffU;
+        result = 0;
+    }
+out:
+    free(request);
+    return result;
+}

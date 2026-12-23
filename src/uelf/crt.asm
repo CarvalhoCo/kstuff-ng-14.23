@@ -11,6 +11,7 @@ global wrmsr_args
 global _start
 extern main
 extern uelf_fpu_finish
+extern uelf_diag_mark
 
 yield:
 push rbp
@@ -70,7 +71,11 @@ lea rsp, [rel stack_end]
 mov rdi, rcx
 mov rsi, r8
 call main
+mov edi, 0x1030
+call uelf_diag_mark
 call uelf_fpu_finish
+mov edi, 0x1031
+call uelf_diag_mark
 hlt
 .unyield:
 mov rax, rcx

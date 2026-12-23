@@ -164,10 +164,18 @@ static int phys_copyin(uint64_t vaddr, const void *src, uint64_t sz, uint64_t dm
     return 0;
 }
 
+#if KSTUFF_KELF_NO_TF
+int kstuff_widen_max_prot(int pid, uint64_t addr, uint64_t len, int prot);
+#endif
+
 static uint64_t kstuff_remote_syscall(int pid, int nr,
                                       uint64_t a0, uint64_t a1, uint64_t a2,
                                       uint64_t a3, uint64_t a4, uint64_t a5) {
     uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
+#if KSTUFF_KELF_NO_TF
+    if (nr == SYS_mprotect)
+        kstuff_widen_max_prot(pid, a0, a1, (int)a2);
+#endif
     return __syscall(KEKCALL_REMOTE_SYSCALL, pid, nr, args);
 }
 

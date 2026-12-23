@@ -53,6 +53,14 @@ void r0gdb_wrmsr(uint32_t ecx, uint64_t value);
 //read CR3 (after instrumentation is initialized)
 uint64_t r0gdb_read_cr3(void);
 
+//14.xx: kernel calls go through int9 + a ret chain because a ring-0 #DB never comes back
+int r0gdb_rop_mode(void);
+
+#if KSTUFF_RIK_PROBE
+//bisect run_in_kernel on a new firmware, then restore gates
+int r0gdb_rik_probe(void);
+#endif
+
 /* utils */
 
 //kernel function call
