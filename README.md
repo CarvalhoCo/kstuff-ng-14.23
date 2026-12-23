@@ -1,33 +1,33 @@
 <p align="center">
-  <img src=".github/assets/kstuff-ng.svg" alt="kstuff-ng - PlayStation 5 payload" width="100%">
+  <img src=".github/assets/elkerninostuff.svg" alt="ElKerninoStuff - PlayStation 5 payload" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://github.com/EchoStretch/kstuff-ng/releases/latest"><img src="https://img.shields.io/github/v/release/EchoStretch/kstuff-ng?style=for-the-badge&color=a78bfa&labelColor=171b2b" alt="Latest kstuff-ng release"></a>
-  <a href="#compatibility"><img src="https://img.shields.io/badge/PS5-1.00_to_13.60-67e8f9?style=for-the-badge&labelColor=171b2b" alt="PS5 firmware 1.00 to 13.60 - see compatibility"></a>
+  <img src="https://img.shields.io/badge/version-0.1.0-a78bfa?style=for-the-badge&labelColor=171b2b" alt="ElKerninoStuff 0.1.0">
+  <a href="#compatibility"><img src="https://img.shields.io/badge/PS5-14.23_no--TF-67e8f9?style=for-the-badge&labelColor=171b2b" alt="PS5 firmware 14.23 no-TF - see compatibility"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-c4b5fd?style=for-the-badge&labelColor=171b2b" alt="GPL-3.0 license"></a>
 </p>
 
 <p align="center">
   <strong>FPKG support. FSELF loading. Integrated rest-mode handling.</strong><br>
-  Next-generation PS5 kstuff by EchoStretch and the community, built on sleirsgoevy's original kstuff.
+  ElKerninoStuff is a community continuation and rebrand of kstuff-ng, built on sleirsgoevy's original kstuff.
 </p>
 
 <p align="center">
-  <a href="https://github.com/EchoStretch/kstuff-ng/releases/latest"><strong>Download</strong></a> &nbsp; / &nbsp;
   <a href="#getting-started">Getting started</a> &nbsp; / &nbsp;
   <a href="#compatibility">Compatibility</a> &nbsp; / &nbsp;
   <a href="#building-from-source">Build</a> &nbsp; / &nbsp;
-  <a href="https://github.com/EchoStretch/kstuff-ng/issues">Report an issue</a>
+  <a href="#credits">Credits</a> &nbsp; / &nbsp;
+  <a href="https://github.com/Fenix46/kstuff-ng/issues">Report an issue</a>
 </p>
 
 ---
 
-**[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)** is the next-generation PlayStation 5 kstuff payload, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for published builds and release notes.
+**ElKerninoStuff 0.1.0** is a community continuation and rebrand of **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)**, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. The project keeps the FPKG/FSELF kernel and shell patch architecture of its historical kstuff-ng creators and maintainers while continuing development in this branch.
 
 ## What it does
 
-kstuff-ng provides kernel and shell patches for **fake packages (FPKGs)** and **fake-signed executables (FSELFs)** on the PlayStation 5. It includes package and executable handling, NPDRM license handling, PFS cryptography, and the system integration needed to keep these components working together.
+ElKerninoStuff provides kernel and shell patches for **fake packages (FPKGs)** and **fake-signed executables (FSELFs)** on the PlayStation 5. It includes package and executable handling, NPDRM license handling, PFS cryptography, and the system integration needed to keep these components working together.
 
 | Component | Role |
 | :--- | :--- |
@@ -38,7 +38,7 @@ kstuff-ng provides kernel and shell patches for **fake packages (FPKGs)** and **
 | **Crypto** | Uses BearSSL and Intel ISA-L Crypto in the PFS and executable-handling paths. |
 
 > [!IMPORTANT]
-> kstuff-ng requires an existing exploit and a compatible payload loader that supplies the PS5 Payload SDK arguments and kernel read/write primitives. Loading this ELF is a step in an established jailbreak setup; the ELF does not provide the initial exploit.
+> ElKerninoStuff requires an existing exploit and a compatible payload loader that supplies the PS5 Payload SDK arguments and kernel read/write primitives. Loading this ELF is a step in an established jailbreak setup; the ELF does not provide the initial exploit.
 
 ## Getting started
 
@@ -51,10 +51,10 @@ The welcome notification appears earlier in initialization. For FPKG use, wait f
 
 ### Recommended payload order
 
-The [v1.05 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.05) recommend this order for loading speed when using these payloads:
+The upstream [v1.05 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.05) recommend this order for loading speed when using these payloads:
 
 ```text
-kstuff-ng  ->  shadowmountplus  ->  nanodns  ->  ftpsrv
+ElKerninoStuff  ->  shadowmountplus  ->  nanodns  ->  ftpsrv
 ```
 
 This is a startup-order recommendation for that combination, not a list of build dependencies.
@@ -74,14 +74,14 @@ Compare the calculated hash with the first field in the accompanying `kstuff.elf
 
 ## Compatibility
 
-The **v1.05 release declares firmware support from 1.00 to 13.60**. DevKit and TestKit support was added in v1.02. Compatibility still depends on the exact firmware, console type, and available exploit/loader. Consult the selected release's notes for build-specific changes and reported testing.
+**ElKerninoStuff 0.1.0** is the 14.23 no-TF continuation of kstuff-ng. On retail PS5 14.23 it deploys the alias-L2/DMA A53 bootstrap, the no-TF FPKG P2 hooks, and the no-TF FSELF P3 hooks. FPKG installation and a Minecraft `PPSA17221` 01.059.000 launch have been verified on retail hardware; other titles and older firmware paths inherit their upstream kstuff-ng status.
 
 | Scope | Status |
 | :--- | :--- |
-| **Release firmware range** | 1.00 to 13.60, as stated in the release notes. |
+| **PS5 retail 14.23** | Primary branch target: no-TF KELF/UELF, FPKG P2 and FSELF P3 hooks, alias-L2 A53 bootstrap. |
+| **Upstream kstuff-ng firmware range** | Historical 1.00 to 13.60 support remains in the codebase; see the upstream release notes for per-version details. |
+| **14.xx** | `FPKG_FW_14_PLUS=1` and the no-TF flag set are the default in this branch. |
 | **Console types** | Retail, DevKit, and TestKit paths are present. |
-| **Retail 1.05, 1.10, 1.11, 1.13** | The current source disables the FPKG/resume manager on these versions because their retail ShellCore hook sites are absent. Core firmware recognition alone does not imply FPKG availability. |
-| **14.xx** | Outside the declared release range. Standard builds cap FPKG support at 13.60 even though newer core offsets exist. |
 
 <details>
 <summary><strong>Developer note: the optional 14.xx build switch</strong></summary>
@@ -124,7 +124,7 @@ release firmware range.
 
 ## v1.05 highlights
 
-The [v1.05 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.05) report:
+The upstream [v1.05 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/v1.05) report:
 
 - Reduced background CPU overhead during normal system use and game launches through ShellCore NPDRM ioctl pre-filtering and per-CPU firmware profile caching (verified on FW 4.03 and 13.60).
 - A fix for a rare CPU hang that could occur when a thread entered UELF with a pending floating-point exception.
@@ -133,7 +133,7 @@ The [v1.05 release notes](https://github.com/EchoStretch/kstuff-ng/releases/tag/
 - ShellUI hook safety fixes and reduced idle background polling when ShellUI is already patched.
 - Fixes for internal syscall lookup, debug-register cleanup, diagnostic snapshot bounds checks, and incremental build dependencies.
 
-See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for earlier changes and downloads.
+See the upstream [release history](https://github.com/EchoStretch/kstuff-ng/releases) for earlier changes and downloads.
 
 ## Building from source
 
@@ -156,8 +156,8 @@ Download and extract `ps5-payload-sdk.zip` from the [PS5 Payload SDK releases](h
 With the SDK and SQLite prepared:
 
 ```sh
-git clone --recurse-submodules https://github.com/EchoStretch/kstuff-ng.git
-cd kstuff-ng
+git clone --recurse-submodules https://github.com/Fenix46/kstuff-ng.git ElKerninoStuff
+cd ElKerninoStuff
 make -j"$(nproc)"
 ```
 
@@ -207,23 +207,31 @@ For [bug reports](https://github.com/EchoStretch/kstuff-ng/issues), include the 
 
 ## Credits
 
-**[sleirsgoevy](https://github.com/sleirsgoevy)** created the original kstuff work. The project points to [ps4jb-payloads, bd-jb branch](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb) as its original source.
+**ElKerninoStuff 0.1.0** is a community continuation and rebrand of **kstuff-ng**, itself built on sleirsgoevy's original kstuff.
 
-The NG release credits **[EchoStretch](https://github.com/EchoStretch)** for the new design, **[AsakuraFuuko](https://github.com/AsakuraFuuko)** for the FPKG method for firmware 12.00 to 13.60, and **[drakmor](https://github.com/drakmor)** for its integration and code cleanup.
+**Historical kstuff-ng creators and maintainers** — the people who built and maintained the project ElKerninoStuff is based on:
 
-Thanks also to **[ArkSama](https://github.com/ArkSama)**, **[zecoxao](https://github.com/zecoxao)**, **[flatz](https://github.com/flatz)**, **[idlesauce](https://github.com/idlesauce)**, **[buzzer-re](https://github.com/buzzer-re)**, **[Al-Azif](https://github.com/Al-Azif)**, **[Pharaoh2k](https://github.com/Pharaoh2k)**, and everyone who has contributed code, testing, and fixes. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for contribution details.
+- **[sleirsgoevy](https://github.com/sleirsgoevy)** — original kstuff ([ps4jb-payloads, bd-jb branch](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb))
+- **[EchoStretch](https://github.com/EchoStretch)** — kstuff-ng design and maintenance
+- **[AsakuraFuuko](https://github.com/AsakuraFuuko)** — FPKG method for firmware 12.00 to 13.60
+- **[drakmor](https://github.com/drakmor)** — integration and code cleanup
+- **[Pharaoh2k](https://github.com/Pharaoh2k)**, **[ArkSama](https://github.com/ArkSama)**, **[Fuuko](https://github.com/AsakuraFuuko)** — core contributors and historical maintainers
+
+Additional thanks to **[zecoxao](https://github.com/zecoxao)**, **[flatz](https://github.com/flatz)**, **[idlesauce](https://github.com/idlesauce)**, **[buzzer-re](https://github.com/buzzer-re)**, **[Al-Azif](https://github.com/Al-Azif)**, and everyone who contributed code, testing, and fixes to the historical project.
+
+**ElKerninoStuff 0.1.0 maintainers:** **[Fenix46](https://github.com/Fenix46)** and **BreadJS**.
 
 Related work: [kstuff-lite](https://github.com/EchoStretch/kstuff-lite). Crypto dependencies: [BearSSL](https://www.bearssl.org/) and [Intel ISA-L Crypto](https://github.com/intel/isa-l_crypto).
 
 ## License
 
-kstuff-ng is licensed under the [GNU General Public License v3.0](LICENSE). Third-party components retain their respective licenses and notices.
+ElKerninoStuff is licensed under the [GNU General Public License v3.0](LICENSE). Third-party components retain their respective licenses and notices.
 
 ---
 
 <p align="center">
-  <a href="https://github.com/EchoStretch/kstuff-ng/releases/latest">Download latest</a> &nbsp; / &nbsp;
-  <a href="https://github.com/EchoStretch/kstuff-ng/releases">Release history</a> &nbsp; / &nbsp;
-  <a href="https://github.com/EchoStretch/kstuff-ng/issues">Report an issue</a> &nbsp; / &nbsp;
+  <a href="#building-from-source">Build from source</a> &nbsp; / &nbsp;
+  <a href="#credits">Credits</a> &nbsp; / &nbsp;
+  <a href="https://github.com/Fenix46/kstuff-ng/issues">Report an issue</a> &nbsp; / &nbsp;
   <a href="https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb">Original kstuff</a>
 </p>
