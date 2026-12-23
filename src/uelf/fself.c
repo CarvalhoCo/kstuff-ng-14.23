@@ -783,7 +783,7 @@ static uint64_t* fself_p3_word(void)
             return NULL;
         __atomic_store_n(&shared_area.fself_p3.word_pa, pa, __ATOMIC_RELEASE);
     }
-    return (uint64_t*)(DMEM + pa);
+    return (uint64_t*)__builtin_assume_aligned(DMEM + pa, 8);
 }
 
 static void fself_p3_fail(uint64_t failure)

@@ -320,7 +320,7 @@ static int try_handle_gp_probe(uint64_t* regs)
 #else
     // cmpxchg so a later acquirer that already took the restored lock is never clobbered.
     uint64_t expected = KSTUFF_GP_PROBE_POISON;
-    __atomic_compare_exchange_n((uint64_t*)(DMEM + phys), &expected, 1, 0,
+    __atomic_compare_exchange_n((uint64_t*)__builtin_assume_aligned(DMEM + phys, 8), &expected, 1, 0,
                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 #endif
     // The spin loop reads the owner's state; pointing it at ourselves keeps it valid and the next re-read sees the free word.

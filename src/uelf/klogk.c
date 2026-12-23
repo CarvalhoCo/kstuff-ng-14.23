@@ -293,7 +293,7 @@ static void klogk_write(const struct klogk_line* line)
         return;
     }
     (void)copy_u32_from_kernel(&tid, td + KLOGK_TD_TID);
-    uint64_t* word = (uint64_t*)(DMEM + shared_area.klogk.lock_pa);
+    uint64_t* word = (uint64_t*)__builtin_assume_aligned(DMEM + shared_area.klogk.lock_pa, 8);
     int owned = 0;
     for(int i = 0; i < KLOGK_LOCK_TRIES && !owned; i++)
     {
@@ -309,7 +309,7 @@ static void klogk_write(const struct klogk_line* line)
         klogk_count(&shared_area.klogk.busy);
         return;
     }
-    uint64_t* totals = (uint64_t*)(DMEM + shared_area.klogk.total_pa);
+    uint64_t* totals = (uint64_t*)__builtin_assume_aligned(DMEM + shared_area.klogk.total_pa, 8);
     uint8_t* meta = (uint8_t*)(DMEM + shared_area.klogk.meta_pa);
     uint64_t* wrap = (uint64_t*)meta;
     const uint32_t enabled = *(uint32_t*)(meta + 8);

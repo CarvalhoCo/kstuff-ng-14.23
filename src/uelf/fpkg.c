@@ -2039,7 +2039,7 @@ static int fpkg_p2_poison_free_lock(uint64_t pa, uint64_t poison)
 {
     // 1 means free; a held lock (owner pointer or UELF's HELD tag) is never overwritten.
     uint64_t expected = 1;
-    return pa && __atomic_compare_exchange_n((uint64_t*)(DMEM + pa),
+    return pa && __atomic_compare_exchange_n((uint64_t*)__builtin_assume_aligned(DMEM + pa, 8),
                                              &expected, poison, 0,
                                              __ATOMIC_SEQ_CST,
                                              __ATOMIC_SEQ_CST);
@@ -2055,7 +2055,7 @@ static void fpkg_p2_restore_sx(uint64_t pa, uint64_t poison, int flagged_only)
 {
     if(!pa)
         return;
-    uint64_t* word = (uint64_t*)(DMEM + pa);
+    uint64_t* word = (uint64_t*)__builtin_assume_aligned(DMEM + pa, 8);
     uint64_t old = __atomic_load_n(word, __ATOMIC_ACQUIRE);
     while((old & ~0xfull) == poison
        && (!flagged_only || (old & FPKG_P2_SX_WAITERS)))
@@ -2373,7 +2373,7 @@ static uint64_t fpkg_p2_plant_cleanup(const uint64_t* regs, uint64_t td)
     __atomic_store_n(&shared_area.gp_probe.cleanup_ctx, ctx, __ATOMIC_RELEASE);
     __atomic_store_n(&shared_area.gp_probe.cleanup_td, td, __ATOMIC_RELEASE);
     uint64_t unowned = FPKG_P2_MTX_UNOWNED;
-    if(!__atomic_compare_exchange_n((uint64_t*)(DMEM + pa), &unowned,
+    if(!__atomic_compare_exchange_n((uint64_t*)__builtin_assume_aligned(DMEM + pa, 8), &unowned,
                                     KSTUFF_CLEANUP_MTX_POISON, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
     {
@@ -2425,7 +2425,7 @@ int fpkg_p2_handle_cleanup_gp(uint64_t* regs, int reg)
         if(failure)
             fpkg_p2_cleanup_fail(failure);
         uint64_t poison = KSTUFF_CLEANUP_MTX_POISON;
-        __atomic_compare_exchange_n((uint64_t*)(DMEM + pa), &poison,
+        __atomic_compare_exchange_n((uint64_t*)__builtin_assume_aligned(DMEM + pa, 8), &poison,
                                     FPKG_P2_MTX_UNOWNED, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
         __atomic_compare_exchange_n(&shared_area.gp_probe.cleanup_word_pa,
@@ -2446,7 +2446,7 @@ static void fpkg_p2_drop_cleanup(uint64_t td)
                               __ATOMIC_ACQUIRE) != td)
         return;
     uint64_t poison = KSTUFF_CLEANUP_MTX_POISON;
-    __atomic_compare_exchange_n((uint64_t*)(DMEM + pa), &poison,
+    __atomic_compare_exchange_n((uint64_t*)__builtin_assume_aligned(DMEM + pa, 8), &poison,
                                 FPKG_P2_MTX_UNOWNED, 0,
                                 __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     if(__atomic_compare_exchange_n(&shared_area.gp_probe.cleanup_word_pa,
