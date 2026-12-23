@@ -202,6 +202,16 @@ fpkg_msgbuf_blob_start:
     add x7, x7, #8
     subs w6, w6, #1
     b.ne .Lrestore_word
+    /* Clean and invalidate the restored dispatch lines so a warm A53 reset
+     * cannot keep a stale cached copy across a console Restart. */
+    ldr w6, [x8, #12]
+    ldr x7, [x8, #24]
+.Lrestore_clean:
+    dc civac, x7
+    add x7, x7, #64
+    subs w6, w6, #8
+    b.gt .Lrestore_clean
+    dsb sy
     mov w12, #1               /* Dispatch table restored. */
     add w19, w19, #1
     b .Lreport
