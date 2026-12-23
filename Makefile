@@ -98,6 +98,8 @@ FPKG_MSGBUF_IMAGES := $(FPKG_BUILD)/fpkg_bootstrap_worker.bin
 FPKG_EMBED_OBJ := $(FPKG_BUILD)/fpkg_msgbuf_embed.o
 FPKG_WRITE_IMAGES := $(FPKG_BUILD)/fpkg_bootstrap_worker.bin
 FPKG_WRITE_OBJ := $(FPKG_BUILD)/fpkg_write_embed.o
+FPKG_ALIAS_IMAGES := $(FPKG_BUILD)/fpkg_alias_worker.bin
+FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
 
 YASM   ?= yasm
 NASM   ?= nasm
@@ -122,8 +124,8 @@ LDLIBS := -lkernel \
 
 all: kstuff.elf
 
-kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) Makefile
-	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(LDLIBS) -Wl,-s
+kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) Makefile
+	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(LDLIBS) -Wl,-s
 
 %.o: %.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
@@ -174,6 +176,15 @@ $(FPKG_BUILD)/fpkg_bootstrap_worker.bin: src/fpkg/fpkg_bootstrap_worker.S src/fp
 
 $(FPKG_WRITE_OBJ): src/fpkg/fpkg_write_embed.S $(FPKG_WRITE_IMAGES) $(BUILD_CONFIG) | $(FPKG_BUILD)
 	$(CC) $(CPPFLAGS) -DFPKG_BUILD_OUT=$(FPKG_BUILD) -c $< -o $@
+
+$(FPKG_ALIAS_OBJ): src/fpkg/fpkg_alias_embed.S $(FPKG_ALIAS_IMAGES) $(BUILD_CONFIG) | $(FPKG_BUILD)
+	$(CC) $(CPPFLAGS) -DFPKG_ALIAS_OUT=$(FPKG_BUILD) -c $< -o $@
+
+$(FPKG_BUILD)/fpkg_alias_worker.bin: src/fpkg/fpkg_alias_worker.S src/fpkg/fpkg_bootstrap_layout.h | $(FPKG_BUILD)
+	$(FPKG_A53_CC) --target=aarch64-none-elf -Isrc/fpkg -x assembler-with-cpp -c $< -o $(FPKG_BUILD)/fpkg_alias_worker.o
+	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_write_blob_start -Wl,-Ttext,0 -nostdlib -o $(FPKG_BUILD)/fpkg_alias_worker.elf $(FPKG_BUILD)/fpkg_alias_worker.o
+	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_alias_worker.elf $@
+	@test $$(wc -c < $@) -eq 952
 
 # ---------------------------------------------------------------------------
 # Pinned crypto submodules

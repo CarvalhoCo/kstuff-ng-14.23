@@ -32,16 +32,6 @@ int a53_transport_msgbuf_read_window(uint32_t firmware, uint64_t address,
                                      void *out, uint32_t size);
 int a53_transport_msgbuf_publish_data(uint32_t firmware, uint64_t data_pa,
                                       const void *source, uint32_t size);
-int a53_transport_msgbuf_cache_sync(uint32_t firmware,
-                                    enum a53_core_lane lane);
-int a53_transport_msgbuf_self_test(uint32_t firmware);
-int a53_transport_msgbuf_read_probe(uint32_t firmware, enum a53_core_lane lane,
-                                    uint64_t address, void *out, uint32_t size,
-                                    uint32_t *status_out);
-int a53_transport_msgbuf_read_region(uint32_t firmware, uint64_t address,
-                                     void *out, uint32_t size,
-                                     uint64_t landing);
-int a53_transport_msgbuf_dump_bootlog(const char *path);
 /* 0: worker confirmed; 1: both lanes returned stock GET_BACKTRACE;
  * -1: transport or worker completion is uncertain. */
 int a53_transport_msgbuf_invoke_backtrace(uint32_t firmware,
@@ -62,6 +52,23 @@ void a53_transport_shutdown(void);
 void fpkg_critical_notifications_reset(void);
 int fpkg_has_critical_notification(void);
 void fpkg_notify_critical(const char *format, ...);
+
+/* 14.23 alias-L2 bootstrap low-level mailbox helpers.  These use the same
+ * coredump mailbox initialized by a53_transport_initialize(), never the
+ * far-write aperture. */
+int a53_transport_alias_send_1423(const void *request, uint32_t request_size,
+                                  uint32_t spin_off, uint32_t spin_val,
+                                  uint32_t spin_ms);
+int a53_transport_alias_dma_read_1423(uint32_t offset, void *dst, uint32_t size);
+int a53_transport_alias_dma_write_1423(uint32_t offset, const void *src,
+                                       uint32_t size);
+int a53_transport_alias_read_1423(uint64_t address, uint64_t landing,
+                                  void *out, uint32_t size);
+int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no);
+int a53_transport_alias_invoke_worker_1423(
+    const void *records, uint32_t count, const void *snapshot,
+    uint32_t snapshot_size, uint64_t nonce,
+    struct fpkg_bootstrap_worker_result *out);
 
 #endif
 
