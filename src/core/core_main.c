@@ -2913,7 +2913,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
 #endif
 #endif
-    notify("Welcome To Kstuff NG 1.05\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, Pharaoh2k, ArkSama and Fuuko",
+    notify("Welcome To ElKerninoStuff 0.1.0\nPlayStation 5 FW: %x.%02x (%s)\nHistorical kstuff-ng creators & maintainers: EchoStretch, Drakmor, Pharaoh2k, ArkSama, Fuuko\nMaintained by Fenix46 and BreadJS",
            (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     return 0;
 }

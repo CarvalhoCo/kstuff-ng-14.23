@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="420" viewBox="0 0 1440 420" role="img" aria-labelledby="title desc">
-  <title id="title">kstuff-ng</title>
+  <title id="title">ElKerninoStuff 0.1.0</title>
   <desc id="desc">PlayStation 5 payload. FPKG support, FSELF loading, and rest-mode handling. Cyan and violet circuitry surrounds a layered crystalline core.</desc>
   <defs>
     <linearGradient id="background" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#080f1c"/><stop offset=".55" stop-color="#10152a"/><stop offset="1" stop-color="#1c1432"/></linearGradient>
@@ -42,8 +42,8 @@
       <circle cx="0" cy="-131" r="3" fill="#b6fff7"/>
     </g>
     <rect x="74" y="68" width="26" height="3" rx="1.5" fill="#7ae8ed"/>
-    <text x="114" y="74" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="600" letter-spacing="3.5" fill="#a6b5d0">PLAYSTATION 5 PAYLOAD</text>
-    <text x="69" y="209" font-family="Segoe UI,Arial,sans-serif" font-size="108" font-weight="700" letter-spacing="-5" fill="#f0f5ff">kstuff<tspan fill="url(#spectrum)">-ng</tspan></text>
+    <text x="114" y="74" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="600" letter-spacing="3.5" fill="#a6b5d0">PLAYSTATION 5 PAYLOAD · 0.1.0</text>
+    <text x="69" y="209" font-family="Segoe UI,Arial,sans-serif" font-size="78" font-weight="700" letter-spacing="-3" fill="#f0f5ff">ElKernino<tspan fill="url(#spectrum)">Stuff</tspan></text>
     <text x="75" y="261" font-family="Segoe UI,Arial,sans-serif" font-size="20" letter-spacing=".4" fill="#afbed7">FPKG support. FSELF loading. Rest-mode handling.</text>
     <path d="M75 303H620" stroke="url(#fade)"/>
     <g font-family="Segoe UI,Arial,sans-serif" font-size="11" font-weight="600" letter-spacing="2.1" fill="#8295b9"><text x="75" y="339">KERNEL</text><text x="209" y="339">SHELL</text><text x="330" y="339">CRYPTO</text></g>
