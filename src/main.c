@@ -384,6 +384,14 @@ int main(void)
     // state, busy, bad, rate, lines/256 last printed: drops are the counters to read when kstuff-k: #n numbers skip.
     uint64_t klogk_seen[5] = {0};
 #endif
+#if KSTUFF_KLOGK
+    /* Mirror UELF "kstuff-k:" lines from the PRIVLOG ring into klog once the
+     * A53 install is complete (no more installer kernel_copyin contention). */
+    int klogk_mirror = 0;
+    uint64_t klogk_kdata = 0, klogk_total_seen = 0;
+    char klogk_line[512];
+    size_t klogk_line_len = 0;
+#endif
     for(uint64_t seen = 0;;)
     {
 #if KSTUFF_FSELF_P3
@@ -618,9 +626,89 @@ int main(void)
                 (unsigned long)__atomic_load_n(&s_p3_file.dropped, __ATOMIC_RELAXED));
         }
         // getppid is hooked, so this enters UELF, which re-poisons "auth sm sx" after a handover.
+#if KSTUFF_KLOGK
+        if(!klogk_mirror && p3_full_pass && kstuff_shared_area_kernel)
+        {
+            uint64_t ready = 0;
+            if(!status_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fpkg_a53_patch_ready),
+                               &ready, sizeof(ready)) && ready)
+            {
+                struct kstuff_klogk k;
+                if(!status_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, klogk),
+                                   &k, sizeof(k)) && k.state == 1 && k.kdata)
+                {
+                    uint64_t total = 0;
+                    if(!status_copyout(k.kdata + KLOGK_PL_TOTAL, &total, sizeof(total)))
+                    {
+                        klogk_kdata = k.kdata;
+                        klogk_total_seen = total;
+                        klogk_mirror = 1;
+                        p3_relay("kstuff-ng: DIAG klogk mirror enabled at total=0x%lx\n",
+                                 (unsigned long)total);
+                    }
+                }
+            }
+        }
+        if(klogk_mirror)
+        {
+            uint64_t total = 0;
+            if(!status_copyout(klogk_kdata + KLOGK_PL_TOTAL, &total, sizeof(total)))
+            {
+                uint64_t delta = total - klogk_total_seen;
+                if(delta > KLOGK_PL_TEXT_SIZE)
+                {
+                    klogk_total_seen = total - KLOGK_PL_TEXT_SIZE;
+                    delta = KLOGK_PL_TEXT_SIZE;
+                }
+                while(delta)
+                {
+                    uint32_t off = (uint32_t)(klogk_total_seen % KLOGK_PL_TEXT_SIZE);
+                    size_t chunk = KLOGK_PL_TEXT_SIZE - off;
+                    if(chunk > delta) chunk = (size_t)delta;
+                    if(chunk > sizeof(klogk_line)) chunk = sizeof(klogk_line);
+                    char buf[512];
+                    if(status_copyout(klogk_kdata + KLOGK_PL_TEXT + off, buf, chunk))
+                        break;
+                    for(size_t i = 0; i < chunk; i++)
+                    {
+                        char c = buf[i];
+                        if(c == '\n')
+                        {
+                            if(klogk_line_len)
+                            {
+                                klogk_line[klogk_line_len] = 0;
+                                if(klogk_line_len >= 10
+                                && !memcmp(klogk_line, "kstuff-k:", 9))
+                                {
+                                    char stamped[sizeof(klogk_line) + 32];
+                                    int m = snprintf(stamped, sizeof(stamped),
+                                                     "%lu.%03lu %s\n",
+                                                     (unsigned long)(p3_now_ms() / 1000),
+                                                     (unsigned long)(p3_now_ms() % 1000),
+                                                     klogk_line);
+                                    if(m > 0)
+                                        p3_queue_put(&s_p3_file, stamped,
+                                                     (size_t)m < sizeof(stamped) ? (size_t)m : sizeof(stamped) - 1);
+                                }
+                                klogk_line_len = 0;
+                            }
+                        }
+                        else if(klogk_line_len + 1 < sizeof(klogk_line))
+                            klogk_line[klogk_line_len++] = c;
+                    }
+                    klogk_total_seen += chunk;
+                    delta -= chunk;
+                }
+            }
+        }
+#endif
         P3_STAGE(P3_ST_GETPPID);
         (void)getppid();
         P3_STAGE(P3_ST_SLEEP);
+#if KSTUFF_KLOGK
+        if(klogk_mirror)
+            p3_last_event_ms = p3_ms;
+#endif
         usleep(p3_ms - p3_last_event_ms < P3_FAST_MS ? P3_FAST_POLL_US : P3_POLL_US);
 #else
         sleep(1);
